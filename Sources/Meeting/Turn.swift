@@ -1,3 +1,5 @@
+// Track the current Zoom turn and keep its displayed reply in sync.
+
 import Foundation
 
 @MainActor
@@ -7,23 +9,38 @@ final class Turn {
     private let snapshot: KnowledgeSnapshot?
     private let terminal: Terminal
     private var startFrame: Int64?
+    private var voiceStart: Int64 = -1
     private var lastVoice: Int64 = -1
     private var lastMic: Int64 = -48_000
+    private var precedingMic: Int64 = -1
+    private var finalizedMic: Int64 = 0
+    private var pendingMicStart: Int64?
+    private var askedMicFinal: Int64 = -1
+    var microphoneRecognitionAvailable = false
     private var position: Int64 = 0
     private var lastZoomVoiced = false
     private var micSpeaking = false
     private var spokenOver = false
     private var visible = false
+    private var readingSuggestion = false
+    private var previousSuppressedSpeechEnd: Int64?
     private var finalized: Int64 = 0
     private var finalPieces: [SpeechPiece] = []
     private var partials: [SpeechPiece] = []
     private var text = ""
+    private var question = ""
     private var textThrough: Int64 = -1
-    private static let acknowledgements = ["それでですね", "ええと", "えっと", "うん", "なるほど", "そうですね"]
+    private static let continuations = ["それでですね", "ええと", "えっと", "えーと", "あの", "はい", "ええ", "うん",
+                                       "なるほど", "そうですね", "言い直します", "訂正します"]
+    private static let corrections = ["違う", "違います", "あ、違う", "あ、違います", "あ違う", "あ違います"]
+    private static let questionEndings = ["ですか", "ますか", "ましたか", "ませんか", "でしたか", "でしょうか"]
+    private var awaitingContinuation = false
     private var history: [ConversationLine] = []
     private var historyBoundary: Int64 = -1
     private var historyCount = -1
+    private var historyOmitsMic = false
     private var changedAt = ContinuousClock.now
+    private var questionChangedAt = ContinuousClock.now
     private var generation: Task<Void, Never>?
     private var previousGeneration: Task<Void, Never>?
     private var display: Task<Void, Never>?
@@ -33,7 +50,7 @@ final class Turn {
     private var askedFinal: Int64 = -1
     private var active = true
     private var deadline: ContinuousClock.Instant?
-    var requestFinal: ((Int64) -> Void)?
+    var requestFinal: ((AudioSource, Int64) -> Void)?
     #if MEETING_TESTING
     private let traceStream = TimingTrace.enabled ? UUID().uuidString : ""
     private var traceState: [String: Int64] = [:]
@@ -47,15 +64,17 @@ final class Turn {
         TimingTrace.point(event, context: traceContext, detail: detail, fields: fields)
     }
 
+    // Record why the current turn is or is not ready for display.
     private func traceAvailability() {
         guard TimingTrace.enabled, startFrame != nil else { return }
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         let states: [String: Int64] = [
             "active": active ? 1 : 0,
             "speech_quiet": position - lastVoice >= 28_800 ? 1 : 0,
-            "asr_ready": finalized >= lastVoice && partials.allSatisfy({ $0.start >= lastVoice }) ? 1 : 0,
+            "asr_ready": recognitionReady ? 1 : 0,
             "has_text": words.isEmpty ? 0 : 1,
-            "acknowledgement": Self.acknowledgements.contains(words) ? 1 : 0,
+            "acknowledgement": awaitingContinuation ? 1 : 0,
+            "mic_context_ready": microphoneContextReady ? 1 : 0,
             "stable_text": changedAt.duration(to: .now) >= .milliseconds(300) ? 1 : 0,
             "speaker_overlap": (spokenOver || micSpeaking) ? 1 : 0,
             "past_deadline": deadline.map { .now >= $0 } == true ? 1 : 0,
@@ -77,6 +96,7 @@ final class Turn {
         self.terminal = terminal
     }
 
+    // Cancel a reply attempt after its audio, text, or context changes.
     private func invalidate(clear: Bool = true) {
         version += 1
         if let generation { generation.cancel(); previousGeneration = generation }
@@ -85,16 +105,30 @@ final class Turn {
         display = nil
         candidate = nil
         requested = false
-        if clear && visible { terminal.clear(); visible = false }
+        if clear && !readingSuggestion { clearSuggestion() }
     }
+
+    // Clear the current terminal suggestion and its display state.
+    private func clearSuggestion() {
+        guard visible else { return }
+        terminal.clear()
+        visible = false
+        readingSuggestion = false
+        #if MEETING_TESTING
+        trace("terminal_clear")
+        #endif
+    }
+    // Cancel reply work when recording in this segment stops.
     func stop() {
         #if MEETING_TESTING
         trace("turn_end", detail: "segment_stopped", fields: ["lastVoiceFrame": lastVoice])
         #endif
         active = false
-        invalidate()
+        invalidate(clear: false)
+        clearSuggestion()
     }
 
+    // Update speaker activity and split turns from captured audio.
     func audio(_ frame: CaptureFrame, anchor: ContinuousClock.Instant) {
         position = frame.start + Int64(frame.zoom.count)
         let mic = !frame.echoOnly && CaptureVoice.isVoiced(frame.microphone)
@@ -105,8 +139,9 @@ final class Turn {
                 trace("cancel_revision", detail: "microphone_started")
                 #endif
                 invalidate(clear: false)
-                if startFrame != nil { spokenOver = true }
+                readingSuggestion = visible
             }
+            if startFrame != nil { spokenOver = true }
             micSpeaking = true
             lastMic = position
         } else if micSpeaking && position - lastMic >= 14_400 {
@@ -116,17 +151,23 @@ final class Turn {
             #endif
             invalidate()
         }
+        if readingSuggestion && position - lastMic >= 28_800 { clearSuggestion() }
         if zoom {
             if !lastZoomVoiced {
-                if startFrame == nil || frame.start - lastVoice >= 28_800 {
+                let changedSpeaker = !mic && lastMic > lastVoice && lastMic <= frame.start
+                if startFrame == nil || changedSpeaker || frame.start - lastVoice >= 28_800 {
                     #if MEETING_TESTING
                     trace("turn_end", detail: "next_turn", fields: ["lastVoiceFrame": lastVoice])
                     traceState = [:]
                     #endif
+                    previousSuppressedSpeechEnd = spokenOver ? lastVoice : nil
                     startFrame = frame.start
-                    spokenOver = micSpeaking
+                    spokenOver = mic
+                    precedingMic = lastMic
                     text = ""
+                    question = ""
                     textThrough = -1
+                    awaitingContinuation = false
                     finalPieces.removeAll { $0.end <= frame.start }
                     #if MEETING_TESTING
                     trace("turn_start")
@@ -136,8 +177,10 @@ final class Turn {
                     trace("cancel_revision", detail: "speech_resumed")
                     #endif
                 }
+                voiceStart = frame.start
                 invalidate(clear: !micSpeaking)
                 changedAt = .now
+                questionChangedAt = changedAt
             }
             lastVoice = position
             deadline = anchor.advanced(by: .seconds(Double(lastVoice) / 48_000 + 6))
@@ -150,48 +193,123 @@ final class Turn {
         lastZoomVoiced = zoom
     }
 
+    // Update the current turn from revised and finalized Zoom transcription.
     func recognition(_ final: [SpeechPiece], _ partial: [SpeechPiece], through: Int64) {
         #if MEETING_TESTING
         let previousWatermark = finalized
         #endif
         finalized = max(finalized, through)
         finalPieces.append(contentsOf: final)
-        // Completed turns are already in the persisted conversation history.
+        // Earlier turns are supplied through the conversation history.
         if let startFrame { finalPieces.removeAll { $0.end <= startFrame } }
         partials = partial
         guard let startFrame else { return }
         let pieces = (finalPieces + partials).filter { $0.end > startFrame && $0.start < position + 960 }
+            .compactMap { piece in
+                if let previousSuppressedSpeechEnd, piece.start < previousSuppressedSpeechEnd, piece.start < startFrame {
+                    return Self.wordsAfterEarlierQuestion(piece, start: startFrame)
+                }
+                return piece
+            }
             .sorted { $0.start < $1.start }
         let nowText = pieces.map(\.text).joined()
         #if MEETING_TESTING
         let previousTextThrough = textThrough
         #endif
+        let hadCurrentWords = textThrough > voiceStart
         textThrough = pieces.lazy.map(\.end).max() ?? -1
+        let clauses = pieces.last?.text.split(whereSeparator: { "。！？!?".contains($0) }) ?? []
+        let waits = clauses.last.map {
+            let words = $0.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            return Self.continuations.contains(words) ||
+                ((pieces.count > 1 || clauses.count > 1) && Self.corrections.contains(words))
+        } ?? false
         let changed = text != nowText
+        let continuationChanged = awaitingContinuation != waits
+        awaitingContinuation = waits
+        let revisedQuestion = changed ? Self.replyInput(nowText) : question
         if changed {
+            text = nowText
+            changedAt = .now
+        }
+        let questionChanged = question != revisedQuestion
+        if questionChanged || continuationChanged || (hadCurrentWords && textThrough <= voiceStart) {
             #if MEETING_TESTING
             trace("cancel_revision", detail: "asr_changed")
             #endif
-            text = nowText
-            changedAt = .now
+            question = revisedQuestion
+            questionChangedAt = changedAt
             invalidate(clear: !micSpeaking)
         }
         #if MEETING_TESTING
-        if changed || !final.isEmpty || finalized != previousWatermark || textThrough != previousTextThrough {
-            trace("asr_update", detail: changed ? "text_changed" : "progress",
+        if changed || continuationChanged || !final.isEmpty || finalized != previousWatermark || textThrough != previousTextThrough {
+            trace("asr_update", detail: questionChanged ? "text_changed" : (changed ? "equivalent_text" : "progress"),
                   fields: ["watermarkFrame": finalized, "lastVoiceFrame": lastVoice, "textThroughFrame": textThrough,
                            "finalPieces": Int64(final.count), "pendingPieces": Int64(partial.count),
-                           "coversVoiceTail": finalized >= lastVoice && partial.allSatisfy({ $0.start >= lastVoice }) ? 1 : 0])
+                           "coversVoiceTail": recognitionReady ? 1 : 0])
         }
         #endif
     }
 
+    // Normalize question punctuation without hiding a possible change in meaning.
+    private static func replyInput(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let marked = trimmed.hasSuffix("?") || trimmed.hasSuffix("？")
+        let words = marked ? trimmed.dropLast().trimmingCharacters(in: .whitespaces) : trimmed
+        guard questionEndings.contains(where: words.hasSuffix)
+        else { return trimmed }
+        // Keep words, identifiers and punctuation that can change a question's meaning.
+        let explicit = ["何ですか", "何時ですか", "何分ですか", "何秒ですか", "何回ですか", "何日ですか", "いつですか",
+                        "誰ですか", "だれですか", "どこですか", "どちらですか", "もらえますか", "いただけますか",
+                        "くれますか"].contains(where: words.hasSuffix)
+        return marked || explicit ? words + "？" : trimmed
+    }
+
+    // Recover a new question when recognition combines it with a suppressed one.
+    private static func wordsAfterEarlierQuestion(_ piece: SpeechPiece, start: Int64) -> SpeechPiece? {
+        let stops = "。！？!?"
+        guard piece.text.split(whereSeparator: { stops.contains($0) }).count == 2,
+              let boundary = piece.text.firstIndex(where: { stops.contains($0) }) else { return nil }
+        let earlier = piece.text[..<boundary].trimmingCharacters(in: .whitespacesAndNewlines)
+        let mark = piece.text[boundary]
+        guard !earlier.isEmpty,
+              mark == "？" || mark == "?" || (mark == "。" && questionEndings.contains(where: earlier.hasSuffix)) else { return nil }
+        let latest = piece.text[piece.text.index(after: boundary)...].drop(while: { stops.contains($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !latest.isEmpty else { return nil }
+        return SpeechPiece(start: start, end: piece.end, text: latest)
+    }
+
+    private var recognitionReady: Bool {
+        finalized >= lastVoice && partials.allSatisfy { $0.start >= lastVoice }
+    }
+
+    // Track whether the preceding microphone speech has been transcribed.
+    func microphoneRecognition(through frame: Int64, pending: [SpeechPiece]) {
+        let wasReady = microphoneContextReady
+        finalizedMic = frame
+        pendingMicStart = pending.lazy.map(\.start).min()
+        if wasReady && !microphoneContextReady { invalidate(clear: !micSpeaking) }
+    }
+
+    private var microphoneContextMissing: Bool {
+        finalizedMic < precedingMic || pendingMicStart.map { $0 < precedingMic } == true
+    }
+
+    private var microphoneContextReady: Bool {
+        !microphoneRecognitionAvailable || !microphoneContextMissing
+    }
+
+    // Select the confirmed conversation available to the current turn.
     func setHistory(_ lines: [Utterance], base: Int64) {
         let boundary = base + (startFrame ?? 0)
-        guard historyCount != lines.count || historyBoundary != boundary else { return }
+        let omitMic = !microphoneRecognitionAvailable && microphoneContextMissing
+        guard historyCount != lines.count || historyBoundary != boundary || historyOmitsMic != omitMic else { return }
         historyCount = lines.count
         historyBoundary = boundary
-        let input = lines.filter { $0.endFrame <= boundary }.sorted { $0.startFrame < $1.startFrame }
+        historyOmitsMic = omitMic
+        // Untranscribed recent speech may supersede an older statement by the user.
+        let input = lines.filter { $0.endFrame <= boundary && (!omitMic || $0.source != .mic) }.sorted { $0.startFrame < $1.startFrame }
             .suffix(6).map { ConversationLine(speaker: $0.source.label, text: $0.text) }
         if history.map({ [$0.speaker, $0.text] }) != input.map({ [$0.speaker, $0.text] }) {
             history = input
@@ -202,6 +320,7 @@ final class Turn {
         }
     }
 
+    // Request recognition, generation, and display as each becomes ready.
     func tick() {
         #if MEETING_TESTING
         traceAvailability()
@@ -210,7 +329,7 @@ final class Turn {
               let deadline, ContinuousClock.now < deadline else { return }
         let silence = position - lastVoice
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-        let replyable = !words.isEmpty && !Self.acknowledgements.contains(words)
+        let replyable = !words.isEmpty && !awaitingContinuation
         let stableText = changedAt.duration(to: .now) >= .milliseconds(300)
         // Early forced finalization can commit an incomplete sentence even after speech ends.
         let early = silence >= 28_800 && textThrough >= lastVoice && stableText && replyable &&
@@ -221,17 +340,32 @@ final class Turn {
             trace("force_finalize_requested", detail: early ? "stable_text_through_voice" : "three_second_fallback",
                   fields: ["throughFrame": position - 960, "lastVoiceFrame": lastVoice, "textThroughFrame": textThrough])
             #endif
-            requestFinal?(position - 960)
+            requestFinal?(.zoom, position - 960)
         }
-        guard replyable else { return }
-        if !requested, stableText {
+        guard replyable, textThrough > voiceStart else { return }
+        if !microphoneContextReady {
+            if position - precedingMic >= 144_000, askedMicFinal != precedingMic {
+                askedMicFinal = precedingMic
+                #if MEETING_TESTING
+                trace("force_finalize_requested", detail: "preceding_microphone",
+                      fields: ["throughFrame": position - 960, "lastVoiceFrame": lastVoice])
+                #endif
+                requestFinal?(.mic, position - 960)
+            }
+            return
+        }
+        let stableQuestion = questionChangedAt.duration(to: .now) >= .milliseconds(300)
+        let complete = question.last.map { "。！？!?".contains($0) } == true
+        let readyAtVoiceEnd = silence >= 9_600 && (recognitionReady || (textThrough >= lastVoice && complete))
+        if !requested, stableQuestion || readyAtVoiceEnd {
             requested = true
             let stamp = version
-            let question = text, context = history
+            let question = self.question, context = history
             let previous = previousGeneration
             #if MEETING_TESTING
             let attempt = traceContext
-            trace("reply_scheduled", fields: ["lastVoiceFrame": lastVoice, "positionFrame": position])
+            trace("reply_scheduled", detail: stableQuestion ? "stable_text" : "complete_tail",
+                  fields: ["lastVoiceFrame": lastVoice, "positionFrame": position])
             #endif
             generation = Task { [weak self, engine, choice, snapshot] in
                 do {
@@ -276,8 +410,7 @@ final class Turn {
                 }
             }
         }
-        guard !visible, display == nil, let candidate, finalized >= lastVoice, silence >= 28_800,
-              partials.allSatisfy({ $0.start >= lastVoice }) else { return }
+        guard !visible, display == nil, let candidate, recognitionReady, silence >= 28_800 else { return }
         let stamp = version
         #if MEETING_TESTING
         let attempt = traceContext
@@ -294,6 +427,10 @@ final class Turn {
                 #if MEETING_TESTING
                 TimingTrace.point("display_skipped", context: attempt, detail: .now >= deadline ? "deadline" : "stale")
                 #endif
+                return
+            }
+            guard recognitionReady, microphoneContextReady else {
+                display = nil
                 return
             }
             if valid {
@@ -313,12 +450,15 @@ final class Turn {
                 #endif
                 invalidate()
                 changedAt = .now
+                questionChangedAt = changedAt
             }
         }
     }
 
+    // Check whether a pending reply still belongs to the active turn.
     private func current(_ stamp: Int) -> Bool {
-        active && version == stamp && !spokenOver && !micSpeaking && (deadline.map { ContinuousClock.now < $0 } ?? false)
+        active && version == stamp && !spokenOver && !micSpeaking && microphoneContextReady && textThrough > voiceStart &&
+            (deadline.map { ContinuousClock.now < $0 } ?? false)
     }
 }
 

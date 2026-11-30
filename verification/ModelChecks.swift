@@ -1,3 +1,5 @@
+// Verify reply grounding, model selection, and external request boundaries.
+
 import Foundation
 
 private struct Check: LocalizedError {
@@ -25,7 +27,7 @@ private actor Gate {
 
 @main struct ModelChecks {
     static func main() async throws {
-        let root = URL(fileURLWithPath: CommandLine.arguments[1])
+        let root = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
         if CommandLine.arguments[2] == "real" {
             let commit = CommandLine.arguments[3]
             let choice = CommandLine.arguments.dropFirst(4).first.map(ModelChoice.openAI) ?? .local
@@ -35,6 +37,7 @@ private actor Gate {
         try await runMock(root, port: CommandLine.arguments[2])
     }
 
+    // Check model behavior with recorded requests and controlled responses.
     static func runMock(_ root: URL, port: String) async throws {
         let endpoint = URL(string: "http://127.0.0.1:\(port)/v1/responses")!
         let cloud = ModelChoice.openAI("fixture-model")
@@ -43,6 +46,31 @@ private actor Gate {
         let changedFile = root.appendingPathComponent("wire-delete-pending.md")
         let noReason = root.appendingPathComponent("wire-no-reason.md")
         let glossary = root.appendingPathComponent("glossary.md")
+        let labeling = root.appendingPathComponent("wire-private-labels.md")
+        let otherLabeling = root.appendingPathComponent("wire-private-other-labels.md")
+        let passed = "銀の入荷ラベルは点検に合格した箱です。"
+        let failed = "銅の入荷ラベルは点検に合格しなかった箱です。"
+        let repacked = "鉄の入荷ラベルは梱包し直した箱です。"
+        let collided = "藍の入荷ラベルは台車に衝突した箱です。"
+        let crossed = "点検に合格したときは何の入荷ラベルと呼びますか。"
+        let names: [(question: String, reply: String, quote: String, allowed: Bool)] = [
+            ("銀の入荷ラベルという用語はどういう意味ですか。", passed, passed, true),
+            ("点検に合格したときはどの入荷ラベルと呼びますか。",
+             "点検に合格したときは銀の入荷ラベルと呼びます。", passed, true),
+            ("点検に合格した時はどの入荷ラベルと呼びますか。",
+             "点検に合格したときは銀の入荷ラベルと呼びますか。", passed, false),
+            ("点検に合格しなかったときはどの入荷ラベルと呼びますか。",
+             "点検に合格しなかったときは銅の入荷ラベルと呼びます。", failed, true),
+            ("点検に合格した場合はどの入荷ラベルと呼びますか。",
+             "点検に合格したときは銅の入荷ラベルと呼びます。", passed, false),
+            ("梱包し直したときはどの入荷ラベルと呼びますか。",
+             "梱包し直したときは銀の入荷ラベルと呼びます。", passed, false),
+            ("点検に合格しなかった場合はどの入荷ラベルと呼びますか。",
+             "点検に合格しなかったときは銀の入荷ラベルと呼びます。", passed, false),
+            ("台車が衝突したときはどの入荷ラベルと呼びますか。",
+             "台車が衝突したときは藍の入荷ラベルと呼びます。", collided, false),
+            (crossed, "点検に合格したときは鉄の入荷ラベルと呼びます。", passed, false),
+        ]
         let config = root.appendingPathComponent("wire-knowledge.json")
         let inputs = [
             KnowledgeInput(kind: .text, path: publicFile.path, allowCloud: true),
@@ -50,6 +78,8 @@ private actor Gate {
             .init(kind: .text, path: changedFile.path, allowCloud: true),
             .init(kind: .text, path: noReason.path, allowCloud: true),
             .init(kind: .text, path: glossary.path),
+            .init(kind: .text, path: labeling.path),
+            .init(kind: .text, path: otherLabeling.path),
         ]
         try """
         # 通知係 example/wire#42
@@ -77,7 +107,11 @@ private actor Gate {
         try """
         # 封筒
         青い封筒は配信前の通知です。赤い封筒は配送に失敗した通知です。
+        # 整理札
+        白の整理札は未着を表します。黒の整理札は到着を表します。
         """.write(to: glossary, atomically: true, encoding: .utf8)
+        try "# 入荷ラベル\n\(passed)\(failed)".write(to: labeling, atomically: true, encoding: .utf8)
+        try "# 入荷ラベル\n\(repacked)\(collided)".write(to: otherLabeling, atomically: true, encoding: .utf8)
         try JSONEncoder().encode(inputs).write(to: config, options: .atomic)
         let knowledge = KnowledgeIndex(inputs: inputs, cacheDirectory: root.appendingPathComponent("wire-cache")) {
             try JSONDecoder().decode([KnowledgeInput].self, from: Data(contentsOf: config))
@@ -85,9 +119,48 @@ private actor Gate {
         try await knowledge.refresh()
         let snapshot = try await knowledge.snapshot()
         let intro = Gate()
+        let plainIntro = Gate()
+        let firstIntroduction = Gate()
+        let consultation = Gate()
         let consolidation = Gate()
         let correctedClaim = Gate()
         let choiceAttempt = Gate()
+        let offerAttempt = Gate()
+        let preferenceAttempt = Gate()
+        let tentativeAttempt = Gate()
+        let timingAttempt = Gate()
+        let arrivalAttempt = Gate()
+        let reasonEchoAttempt = Gate()
+        let requestAttempt = Gate()
+        let overviewAttempt = Gate()
+        let forwardRequestAttempt = Gate()
+        let experienceAttempt = Gate()
+        let unsolicitedAttempt = Gate()
+        let offer = "画面を共有しましょうか。"
+        let offerPreferences = [
+            ("画面の文字は読めないので口で説明してください。", "画面は読めないので、口頭で説明してください。"),
+            ("確認したいので画面を見せてください。", "画面の共有をお願いします。"),
+        ]
+        let nonquestions: [(current: String, previous: String, reply: String)] = [
+            ("地図を先に見せるほうが分かりやすいと思います。", "発表の冒頭は何からにしますか。",
+             "地図を先に見せると、聞き手が順路をイメージしやすそうですね。"),
+            ("仕上げの色を決められずに迷っています。", "展示の支度はどこで困っていますか。",
+             "会場の照明で色を見比べてみませんか。"),
+            ("下書きは半分までできました。", "冊子の進み具合はいかがですか。",
+             "残りのページで手伝えるところはありますか。"),
+            ("いえ、木曜日です。", "下見は金曜日でしたか。", "下見は木曜日ですね。"),
+            ("いえ、木曜日です。", "展示は金曜日からでしたか。", "展示は木曜日からですね。"),
+        ]
+        let plainUncertainty: [(question: String, draft: String, expected: String?)] = [
+            ("会議のメモはどこにありますか？", "メモの場所が分からない。", "メモの場所が分かりません。"),
+            ("会議の議事メモはどこにありますか？", "私は議事メモの場所がわからない", "私は議事メモの場所がわかりません。"),
+            ("今日中に対応できますか？", "今日の期限に対応できるかは確認できていない。", "今日の期限に対応できるかは確認できていません。"),
+            ("明日までに返答できますか？", "まだ明日までに返答できるか確認できていない。", "まだ明日までに返答できるか確認できていません。"),
+            ("今日中に手配できますか？", "今日中に手配します。", nil),
+            ("今日中に共有できますか？", "今日中には共有できません。", nil),
+            ("今日中に転送できますか？", "今日中に転送できますしメモの場所が分からない。", nil),
+            ("今日中に提出できますか？", "今日中に提出できないので場所が分からない。", nil),
+        ]
         let model = ModelEngine(testEndpoint: endpoint) { input, purpose in
             let request = try JSONSerialization.jsonObject(with: input) as! [String: Any]
             if purpose == "summary" {
@@ -126,12 +199,17 @@ private actor Gate {
             let texts = (request["sources"] as! [[String: String]]).compactMap { $0["excerpt"] }.joined()
             let mode = request["target"] as! String
             let question = request["question"] as! String
-            func conversation(_ text: String) throws -> Data {
-                try JSONSerialization.data(withJSONObject: [
-                    "action": "reply", "mode": "conversation", "text": text,
-                    "sourceIDs": [], "supportingQuote": "",
-                ])
+            if let wording = plainUncertainty.first(where: { $0.question == question }) {
+                guard mode == "fact_unknown", texts.isEmpty else {
+                    throw Check("unverified fact was routed to a different response mode")
+                }
+                return try JSONSerialization.data(withJSONObject: ["mode": "unknown", "text": wording.draft])
             }
+            // Encode a fixture reply that uses the conversation alone.
+            func conversation(_ text: String) throws -> Data {
+                try JSONSerialization.data(withJSONObject: ["text": text])
+            }
+            // Encode a fixture reply with its selected source and quote.
             func grounded(_ text: String, quote: String, mode: String = "grounded") throws -> Data {
                 let sources = request["sources"] as! [[String: String]]
                 guard let source = sources.first(where: { $0["excerpt"]?.contains(quote) == true }),
@@ -140,20 +218,72 @@ private actor Gate {
                     "action": "reply", "mode": mode, "text": text, "sourceIDs": [id], "supportingQuote": quote,
                 ])
             }
-            if question.contains("どんな違い") {
+            if let example = names.first(where: { $0.question == question }) {
+                if question == crossed {
+                    let sources = request["sources"] as! [[String: String]]
+                    let ids = sources.filter {
+                        $0["excerpt"]?.contains(passed) == true || $0["excerpt"]?.contains(repacked) == true
+                    }.compactMap { $0["id"] }
+                    guard ids.count == 2 else { throw Check("two distinct label sources were not retrieved") }
+                    return try JSONSerialization.data(withJSONObject: [
+                        "action": "reply", "mode": "grounded", "text": example.reply,
+                        "sourceIDs": ids, "supportingQuote": example.quote,
+                    ])
+                }
+                return try grounded(example.reply, quote: example.quote)
+            }
+            if question == "example/wire#42 ではなぜ通知の再試行を減らしたのですか。" {
+                if await reasonEchoAttempt.next() == 1 {
+                    return try JSONSerialization.data(withJSONObject: [
+                        "action": "reply", "mode": "clarify", "text": "通知の再試行を減らした理由は何でしょうか。",
+                        "sourceIDs": [], "supportingQuote": "",
+                    ])
+                }
+                let quote = "通知の再試行を一回にしたのは通知の二重送信を防ぐためです。"
+                return try grounded(quote, quote: quote)
+            }
+            if question.contains("整理札の違い") {
+                let first = "白の整理札は未着を表します。"
+                return try grounded("白の整理札と黒の整理札には違いがあります。" + first + "黒の整理札は到着を表します。", quote: first)
+            }
+            if question == "打合せの日程は月曜日と水曜日のどちらに決まりましたか。" {
+                return try JSONSerialization.data(withJSONObject: ["mode": "unknown", "text": "打合せの日程は確認できない。"])
+            }
+            if question.contains("どんな違い") || question.contains("封筒の違い") {
                 let red = "赤い封筒は配送に失敗した通知です。"
-                let text = question.contains("青い封筒と赤い封筒") ?
-                    "赤い封筒は配信前の通知で、青い封筒は配送に失敗した通知です。" :
-                    "赤い封筒は配送に失敗した通知で、青い封筒は配信前の通知です。"
+                let text: String
+                if question.contains("青い封筒と赤い封筒"), question.hasSuffix("？") {
+                    text = "赤い封筒は配信前の通知です。青い封筒は配送に失敗した通知です。"
+                } else if question.contains("青い封筒と赤い封筒") {
+                    text = "赤い封筒は配信前の通知で、青い封筒は配送に失敗した通知です。"
+                } else if question.hasSuffix("？") || question.contains("封筒の違い") {
+                    text = red + "青い封筒は配信前の通知です。"
+                } else {
+                    text = "赤い封筒は配送に失敗した通知で、青い封筒は配信前の通知です。"
+                }
                 return try grounded(text, quote: red)
+            }
+            if question.contains("PRの説明を読み上げて") {
+                let quote = "通知の再試行を一回にしたのは通知の二重送信を防ぐためです。"
+                if question.contains("重複") { return try grounded("二重送信を防ぐため、" + quote, quote: quote) }
+                let number = question.contains("別番号") ? "43" : "42"
+                return try grounded("通知係のプルリクエスト " + number + "番では、" + quote, quote: quote)
             }
             if question.contains("という用語は") || question.contains("の呼び方は") || question.contains("と呼ぶのは") {
                 let blue = "青い封筒は配信前の通知です。"
+                if question.contains("の呼び方は") {
+                    let sources = request["sources"] as! [[String: String]]
+                    guard sources.count > 1 else { throw Check("the glossary question needs a distractor source") }
+                    return try JSONSerialization.data(withJSONObject: [
+                        "action": "reply", "mode": "grounded", "text": blue,
+                        "sourceIDs": sources.compactMap { $0["id"] }, "supportingQuote": blue,
+                    ])
+                }
                 return try grounded(blue, quote: blue)
             }
             if question.contains("何色の封筒と") {
                 let red = "赤い封筒は配送に失敗した通知です。"
-                return try grounded(red, quote: red)
+                return try grounded("配送が失敗したときは赤い封筒と呼びます。", quote: red)
             }
             if question.contains("理由記載の照合") {
                 if question.contains("#42") {
@@ -167,7 +297,87 @@ private actor Gate {
                 }
                 return try grounded("再試行回数は1回ですが、理由は確認できません。", quote: change, mode: "unknown")
             }
+            if question.hasPrefix("example/wire#77 再試行回数") {
+                let text = question.contains("何回") ? "再試行回数は1回です。" : "再試行回数は1回ではありません。"
+                return try JSONSerialization.data(withJSONObject: ["mode": "grounded", "text": text])
+            }
             if question == "通知らしたか" { return try conversation("はい、通知しました。") }
+            if question == "申込書を送ってもらえますか。" { return try conversation("申込書を送る準備はできています。") }
+            if question == "少し考えています。" { return try conversation("") }
+            if question == "次の打合せは4時です。何時に集まればいいですか。" {
+                let fact = "次の打合せは4時です。"
+                let answer = await arrivalAttempt.next() == 1 ? fact : "4時に集まりましょう。"
+                return try JSONSerialization.data(withJSONObject: ["mode": "conversation", "text": answer, "supportingQuote": fact])
+            }
+            if question == "私が映像を映しましょうか。" { return try conversation("映像を始めましょうか。") }
+            if question == "どんな仕事をしていますか。" {
+                return try JSONSerialization.data(withJSONObject: ["mode": "unknown", "text": "現在のモードが不明です。"])
+            }
+            if question == "はじめに自己紹介をしてもいいですか。" {
+                return try conversation(await offerAttempt.next() == 1 ?
+                    "自己紹介をしましょうか。" : "どうぞ、お願いします。")
+            }
+            if question == "最初に私が資料を説明しましょうか。" {
+                return try conversation(await offerAttempt.next() == 3 ?
+                    "私が資料を説明します。" : "ぜひ聞かせてください。")
+            }
+            if question == "先にこちらで議事録を共有しましょうか。" {
+                return try conversation("承知いたしました。議事録の共有をお願いします。")
+            }
+            if question == "こちらで資料の画面を共有しましょうか。" {
+                return try conversation("手元で資料を変更しました。画面共有をお願いします。")
+            }
+            if question == offer {
+                let history = request["history"] as! [[String: String]]
+                guard history.count == 1, let line = history.first, line["speaker"] == "自分",
+                      let preference = offerPreferences.first(where: { $0.0 == line["text"] }) else {
+                    throw Check("the offer lost the user's stated preference")
+                }
+                return try conversation(preference.1)
+            }
+            if question == "参考資料を後ほど送っていただけますか。" {
+                return try conversation(await requestAttempt.next() == 1 ?
+                    "参考資料を後ほど送っていただけませんか。" : "参考資料は後ほどお送りします。")
+            }
+            if question == "資料を後で送ってもらえますか。" {
+                return try conversation(await forwardRequestAttempt.next() == 1 ?
+                    "資料を送付しますか？" : "資料は後ほどお送りします。")
+            }
+            if question == "追加資料を後で送ってもらえますか。" {
+                return try conversation("どの資料を送りますか？")
+            }
+            if question == "添付ファイルを確認してもらえますか。" {
+                return try conversation("どのファイルか教えていただけますか。")
+            }
+            if question.contains("午前と午後のどちらに説明を聞きたい") {
+                guard mode == "conversation", (request["history"] as! [Any]).isEmpty else {
+                    throw Check("the other party's preference remained in the local answer prompt")
+                }
+                return try conversation(await tentativeAttempt.next() == 1 ?
+                    "午前に説明を聞きたいです。" : "午前でお願いできますか。")
+            }
+            if question.contains("写真と地図") || question.contains("地図か写真") {
+                let earlier = request["history"] as! [[String: String]]
+                guard mode == "conversation", earlier.count == 1, earlier[0]["speaker"] == "自分",
+                      earlier[0]["text"] == "先に地図を見たいです。" else {
+                    throw Check("the model received the wrong speaker's preference")
+                }
+                return try conversation(await preferenceAttempt.next() == 1 ?
+                    "写真を見たいです。" : "先に地図を見たいです。")
+            }
+            if question == "次の会議の日程は午前と午後のどちらに決まりましたか。" {
+                guard mode == "fact_unknown" else { throw Check("a factual choice was treated as a preference") }
+                return try JSONSerialization.data(withJSONObject: ["mode": "unknown", "text": "次の会議は午後です。"])
+            }
+            if question == "example/wire#77 の変更理由は何ですか。" {
+                guard mode == "identified", (request["sources"] as! [Any]).count == 1 else {
+                    throw Check("the reply without a reason did not have a single source")
+                }
+                return try JSONSerialization.data(withJSONObject: [
+                    "mode": "unknown", "text": "再試行回数は1回ですが、理由はこの資料では確認できません。",
+                    "supportingQuote": "再試行回数は1回です。",
+                ])
+            }
             if question.contains("誰が出走") {
                 return try JSONSerialization.data(withJSONObject: [
                     "action": "reply", "mode": mode == "fact_unknown" ? "unknown" : "conversation",
@@ -213,16 +423,75 @@ private actor Gate {
                 ])
             }
             if question.contains("問い合わせの窓口") {
-                guard mode == "conversation", (request["history"] as! [Any]).isEmpty else {
-                    throw Check("previous introduction reached the model")
+                let earlier = request["history"] as! [[String: String]]
+                guard mode == "conversation", earlier.map({ $0["speaker"] }) == ["相手側", "自分"],
+                      earlier.last?["text"] == "今の担当について教えていただけますか。" else {
+                    throw Check("the previous question and both speakers did not reach the model")
                 }
                 let text = await intro.next() == 1 ?
                     "開発環境の準備について教えてください。" :
-                    "問い合わせの窓口ではどんな相談が多いですか？"
+                    "問い合わせの窓口なら、いろいろな部署の方とお話しする機会がありそうですね。"
                 return try JSONSerialization.data(withJSONObject: [
                     "action": "reply", "mode": "conversation", "text": text,
                     "sourceIDs": [], "supportingQuote": "",
                 ])
+            }
+            if question == "大森です。受付の改善を担当しています。" {
+                return try conversation(await plainIntro.next() == 1 ?
+                    "私は受付の改善を担当しています。" : "受付の改善は初めて訪れる人にも大切な取り組みですね。")
+            }
+            if question == "佐藤です。今週は電話相談を担当しています。" {
+                guard (request["history"] as! [[String: String]]).isEmpty else {
+                    throw Check("an unrelated earlier question reached an independent introduction")
+                }
+                return try conversation(await firstIntroduction.next() == 1 ?
+                    "電話相談に具体的な感想を持っています。" : "電話相談ではどんな相談が多いですか？")
+            }
+            if question == "説明会の参加者を増やしたいです。どんな案がよさそうですか。" {
+                return try conversation(await consultation.next() == 1 ?
+                    "参加者を増やすための案をいくつかご提案できますか。" : "説明会の要点を紹介する短い動画を公開してみませんか。")
+            }
+            if question == "冊子の修正はほぼ終わっています。" {
+                return try conversation("こちらで冊子を週末までに印刷します。")
+            }
+            if question == "最近はプルリクエスト42番の変更理由が気になっています。" {
+                guard mode == "identified", texts.contains("通知の二重送信") else {
+                    throw Check("a source-backed technical concern was treated as an introduction")
+                }
+                let quote = "通知の再試行を一回にしたのは通知の二重送信を防ぐためです。"
+                return try grounded(quote, quote: quote)
+            }
+            if question == "通知係のプルリクエスト 42番について教えてください。" {
+                guard mode == "identified", texts.contains("通知の二重送信") else {
+                    throw Check("the model did not receive the identified PR")
+                }
+                if await overviewAttempt.next() == 1 {
+                    return try JSONSerialization.data(withJSONObject: [
+                        "mode": "clarify", "text": "どのような内容を指していますか。", "sourceIDs": [], "supportingQuote": "",
+                    ])
+                }
+                let quote = "通知の再試行を一回にしたのは通知の二重送信を防ぐためです。"
+                return try grounded(quote, quote: quote)
+            }
+            if question == "通知係のプルリクエスト 42番の担当者について教えてください。" {
+                return try JSONSerialization.data(withJSONObject: [
+                    "mode": "clarify", "text": "担当者が載っている資料はありますか。", "sourceIDs": [], "supportingQuote": "",
+                ])
+            }
+            if nonquestions.contains(where: { $0.current == question }) {
+                let lines = request["history"] as! [[String: String]]
+                guard mode == "conversation", (request["sources"] as! [Any]).isEmpty,
+                      lines.map({ $0["speaker"] }) == ["相手側", "自分"],
+                      let lastQuestion = lines.last?["text"],
+                      let example = nonquestions.first(where: { $0.current == question && $0.previous == lastQuestion })
+                else { throw Check("a statement or correction lost its conversational context") }
+                if question == nonquestions[0].current, await experienceAttempt.next() == 1 {
+                    return try conversation("私も以前、会場の案内を担当した経験があります。")
+                }
+                if question == nonquestions[2].current, await unsolicitedAttempt.next() == 1 {
+                    return try conversation("私が残りのページを今週中に用意します。")
+                }
+                return try conversation(example.reply)
             }
             if question.contains("次の会議は3時です") {
                 return try JSONSerialization.data(withJSONObject: [
@@ -258,13 +527,32 @@ private actor Gate {
                     "sourceIDs": [], "supportingQuote": "明日の会議は午後三時です。",
                 ])
             }
-            if question.contains("締め切りは金曜日です") || question.contains("次の会議は水曜日です") {
+            if question.contains("締め切りは金曜日です") || question.contains("次の会議は水曜日です") ||
+                question.contains("昼休みは正午からです") {
                 guard mode == "conversation_fact" else { throw Check("the current question's declared fact was lost") }
-                let deadline = question.contains("締め切り")
-                let fact = deadline ? "締め切りは金曜日です。" : "次の会議は水曜日です。"
+                let fact: String
+                let answer: String
+                if question.contains("締め切りは金曜日です") {
+                    fact = "締め切りは金曜日です。"
+                    if question.contains("原本を") {
+                        answer = "金曜日までに原本を用意できます。"
+                    } else if question.contains("書類を") {
+                        answer = "金曜日の夕方までに書類を用意します。"
+                    } else if question.hasSuffix("。") {
+                        answer = "金曜日までに用意しますか。"
+                    } else {
+                        answer = await timingAttempt.next() == 1 ? fact : "金曜日までに用意します。"
+                    }
+                } else if question.contains("昼休みは正午からです") {
+                    fact = "昼休みは正午からです。"
+                    answer = question.hasSuffix("？") ? "正午から休みませんか。" : "正午から休みましょうか。"
+                } else {
+                    fact = "次の会議は水曜日です。"
+                    answer = "今回の会議は水曜日でした。"
+                }
                 return try JSONSerialization.data(withJSONObject: [
                     "action": "reply", "mode": "conversation", "sourceIDs": [], "supportingQuote": fact,
-                    "text": deadline ? fact + "今日中に確認します。" : "今回の会議は水曜日でした。",
+                    "text": answer,
                 ])
             }
             if question.contains("画面を共有しましょうか") || question.contains("資料を後で送ってもらえますか") {
@@ -337,6 +625,24 @@ private actor Gate {
         }
         guard case .ambiguous = try snapshot.search(question: "プルリクエスト四十二番の変更は何ですか？", history: []) else {
             throw Check("same-number PRs were not ambiguous")
+        }
+        let historyWithName = [ConversationLine(speaker: "相手側", text: alias)]
+        guard case let .needsEvidence(measure, true) = try snapshot.search(
+            question: "通知で1回と決めたのは何の回数ですか。", history: historyWithName),
+              measure.count == 1, measure[0].document.path == publicFile.path else {
+            throw Check("spoken quantity and earlier repository name did not identify the same document")
+        }
+        let leadQuestion = "example/wire#42 PRの説明を読み上げてください。"
+        let leadReply = try await model.reply(question: leadQuestion, history: [], knowledge: snapshot,
+                                              choice: .local, isCurrent: { true })
+        let wrongLead = try await model.reply(question: leadQuestion + "別番号", history: [], knowledge: snapshot,
+                                              choice: .local, isCurrent: { true })
+        let repeatedReason = try await model.reply(question: leadQuestion + "重複", history: [], knowledge: snapshot,
+                                                   choice: .local, isCurrent: { true })
+        guard leadReply?.text == "通知の再試行を一回にしたのは通知の二重送信を防ぐためです。",
+              leadReply?.citations.first?.hasPrefix(publicFile.path) == true, wrongLead == nil,
+              repeatedReason?.text == leadReply?.text else {
+            throw Check("spoken repository and PR number were not checked against the cited heading")
         }
         let followUp = try await model.reply(
             question: "なぜ再試行を減らしたのですか？ spoken-pr", history: [.init(speaker: "相手側", text: alias)],
@@ -414,14 +720,17 @@ private actor Gate {
         print("PASS combined the subject and predicate only when supported by the same sentence")
         for (question, expected) in [
             ("青い封筒という用語はどういう意味ですか。", "青い封筒は配信前の通知です。"),
-            ("配送が失敗したときは何色の封筒と呼びますか。", "赤い封筒は配送に失敗した通知です。"),
+            ("配送が失敗したときは何色の封筒と呼びますか。", "配送が失敗したときは赤い封筒と呼びます。"),
             ("配信前の通知の呼び方は何ですか。", "青い封筒は配信前の通知です。"),
             ("青い封筒と呼ぶのは通知を配信する前ですか。", "青い封筒は配信前の通知です。"),
             ("赤い封筒と青い封筒にはどんな違いがありますか。", "赤い封筒は配送に失敗した通知で、青い封筒は配信前の通知です。"),
+            ("赤い封筒と青い封筒にはどんな違いがありますか？", "赤い封筒は配送に失敗した通知で、青い封筒は配信前の通知です。"),
+            ("赤い封筒と青い封筒の違いを教えてください。", "赤い封筒は配送に失敗した通知で、青い封筒は配信前の通知です。"),
+            ("白の整理札と黒の整理札の違いを教えてください。", "白の整理札は未着を表し、黒の整理札は到着を表します。"),
         ] {
             let reply = try await model.reply(question: question, history: [], knowledge: snapshot,
                                               choice: .local, isCurrent: { true })
-            guard reply?.text == expected, reply?.citations.first?.hasPrefix(glossary.path) == true else {
+            guard reply?.text == expected, reply?.citations.count == 1, reply?.citations.first?.hasPrefix(glossary.path) == true else {
                 throw Check("supported glossary definition was suppressed: \(question)")
             }
         }
@@ -430,7 +739,36 @@ private actor Gate {
             choice: .local, isCurrent: { true }
         )
         guard reversedDefinition == nil else { throw Check("two unrelated subjects and predicates were combined") }
+        let reversedSentences = try await model.reply(
+            question: "青い封筒と赤い封筒にはどんな違いがありますか？", history: [], knowledge: snapshot,
+            choice: .local, isCurrent: { true }
+        )
+        guard reversedSentences == nil else { throw Check("reversed definitions were joined into a spoken answer") }
+        let unknownDate = try await model.reply(question: "打合せの日程は月曜日と水曜日のどちらに決まりましたか。",
+                                                history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard unknownDate?.text == "打合せの日程は確認できません。" else {
+            throw Check("an unverified date was not phrased as a spoken answer")
+        }
+        let sole = try await model.reply(question: "example/wire#77 再試行回数は何回ですか。",
+                                         history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        let denied = try await model.reply(question: "example/wire#77 再試行回数は1回ですか。",
+                                           history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard sole?.text == "再試行回数は1回です。", sole?.citations.first?.hasPrefix(noReason.path) == true,
+              denied == nil else { throw Check("sole sentence citation accepted a contradictory answer") }
         print("PASS glossary phrasings and paired definitions keep each subject tied to its source")
+        for example in names {
+            let reply = try await model.reply(question: example.question, history: [], knowledge: snapshot,
+                                              choice: .local, isCurrent: { true })
+            if example.allowed {
+                guard reply?.text == example.reply, reply?.citations.count == 1,
+                      reply?.citations.first?.hasPrefix(labeling.path) == true else {
+                    throw Check("supported label definition was suppressed: \(example.question)")
+                }
+            } else {
+                guard reply == nil else { throw Check("unsupported label definition was accepted: \(example.question)") }
+            }
+        }
+        print("PASS label lookups preserve the name, action, actor, negation and source sentence in both directions")
         let noRecordedReason = try await model.reply(
             question: "example/wire#77 理由記載の照合をお願いします。", history: [], knowledge: snapshot,
             choice: .local, isCurrent: { true }
@@ -447,15 +785,83 @@ private actor Gate {
         }
         print("PASS missing reason reported only with a supported change and no available explanation")
 
+        let reason = try await model.reply(question: "example/wire#42 ではなぜ通知の再試行を減らしたのですか。",
+                                           history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard reason?.text.contains("二重送信を防ぐため") == true, reason?.citations.count == 1 else {
+            throw Check("a paraphrase of the reason question replaced the supported answer")
+        }
+
         let introduction = try await model.reply(
             question: "こんにちは、最近は問い合わせの窓口を担当しています。",
-            history: [.init(speaker: "相手側", text: "山田です。最近は開発環境を準備しています。")],
+            history: [.init(speaker: "相手側", text: "山田です。最近は開発環境を準備しています。"),
+                      .init(speaker: "自分", text: "今の担当について教えていただけますか。")],
             knowledge: snapshot, choice: .local, isCurrent: { true }
         )
         guard introduction?.text.contains("問い合わせ") == true else {
             throw Check("introduction reply did not refer to the current topic")
         }
-        print("PASS outdated topic rejected and introduction regenerated")
+        let namedIntroduction = try await model.reply(question: "大森です。受付の改善を担当しています。",
+            history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard namedIntroduction?.text == "受付の改善は初めて訪れる人にも大切な取り組みですね。" else {
+            throw Check("the reply borrowed the other speaker's role or did not accept a relevant observation")
+        }
+        let independentIntroduction = try await model.reply(
+            question: "佐藤です。今週は電話相談を担当しています。",
+            history: [.init(speaker: "相手側", text: "最近は展示を準備しています。"),
+                      .init(speaker: "自分", text: "会議は何時までですか。")],
+            knowledge: snapshot, choice: .local, isCurrent: { true }
+        )
+        guard independentIntroduction?.text == "電話相談ではどんな相談が多いですか？" else {
+            throw Check("an independent introduction did not get a spoken question on its new topic")
+        }
+        print("PASS introductions preserve both speakers and earlier questions, reject old topics, and preserve ownership of a role")
+
+        let suggested = try await model.reply(question: "説明会の参加者を増やしたいです。どんな案がよさそうですか。",
+                                              history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard suggested?.text == "説明会の要点を紹介する短い動画を公開してみませんか。" else {
+            throw Check("the model returned the request for ideas instead of offering one")
+        }
+        print("PASS a consultation offers an idea instead of asking the other speaker for the same advice")
+
+        for move in nonquestions {
+            let contextualReply = try await model.reply(
+                question: move.current, history: [.init(speaker: "相手側", text: "展示の準備を始めました。"),
+                                                  .init(speaker: "自分", text: move.previous)],
+                knowledge: snapshot, choice: .local, isCurrent: { true }
+            )
+            guard contextualReply?.text == move.reply, contextualReply?.citations.isEmpty == true else {
+                throw Check("a contextual reply was not carried through for a statement or correction")
+            }
+        }
+        let declaredCommitment = "こちらで冊子を週末までに印刷します。"
+        for speaker in ["相手側", "自分"] {
+            let action = try await model.reply(question: "冊子の修正はほぼ終わっています。",
+                history: [.init(speaker: speaker, text: declaredCommitment)], knowledge: snapshot, choice: .local,
+                isCurrent: { true })
+            guard speaker == "自分" ? action?.text == declaredCommitment : action == nil else {
+                throw Check("the model accepted a promise without support from the user or rejected a real promise")
+            }
+        }
+        let technicalConcern = try await model.reply(
+            question: "最近はプルリクエスト42番の変更理由が気になっています。",
+            history: [.init(speaker: "自分", text: "通知係のリポジトリは example/wire です。")],
+            knowledge: snapshot, choice: .local, isCurrent: { true }
+        )
+        guard technicalConcern?.text.contains("二重送信") == true,
+              technicalConcern?.citations.first?.hasPrefix(publicFile.path) == true else {
+            throw Check("the technical concern did not use the referenced material")
+        }
+        print("PASS nonquestions keep their context and an explicit technical concern still requires a source")
+
+        let overview = try await model.reply(question: "通知係のプルリクエスト 42番について教えてください。",
+            history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        let details = try await model.reply(question: "通知係のプルリクエスト 42番の担当者について教えてください。",
+            history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard overview?.text.contains("二重送信") == true, overview?.citations.first?.hasPrefix(publicFile.path) == true,
+              details?.text == "担当者が載っている資料はありますか。" else {
+            throw Check("a known PR overview was returned as a question or a missing detail could not be clarified")
+        }
+        print("PASS an identified PR is summarized directly, while an unconfirmed detail remains open")
 
         let repeated = try await model.reply(
             question: "次の会議は3時です。何時に集まればよいですか？",
@@ -519,13 +925,45 @@ private actor Gate {
             guard verified?.text.contains(expected) == true else { throw Check("confirmed schedule status was lost") }
         }
         print("PASS date/deadline status kept unverified, undecided and decided distinct")
+        for wording in plainUncertainty {
+            let reply = try await model.reply(question: wording.question, history: [], knowledge: snapshot,
+                                              choice: .local, isCurrent: { true })
+            guard reply?.text == wording.expected else {
+                throw Check("unverified answer changed meaning or accepted an assertion: \(wording.draft)")
+            }
+        }
+        print("PASS unconfirmed facts retain their meaning when phrased politely")
         let checkedDeadline = try await model.reply(
             question: "締め切りは金曜日です。いつまでに用意しますか？", history: unrelated,
             knowledge: snapshot, choice: .local, isCurrent: { true }
         )
-        guard checkedDeadline?.text == "締め切りは金曜日です。" else {
-            throw Check("the reported fact was not isolated from unsupported text")
+        guard checkedDeadline?.text == "金曜日までに用意します。" else {
+            throw Check("the reply repeated the deadline instead of proposing the requested action")
         }
+        let arrival = try await model.reply(question: "次の打合せは4時です。何時に集まればいいですか。",
+                                            history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard arrival?.text == "4時に集まりましょう。" else { throw Check("meeting start was repeated without proposing an arrival time") }
+        let rest = try await model.reply(question: "昼休みは正午からです。何時に休みましょうか。", history: unrelated,
+                                        knowledge: snapshot, choice: .local, isCurrent: { true })
+        let suggestion = try await model.reply(question: "昼休みは正午からです。何時に休みましょうか？", history: unrelated,
+                                               knowledge: snapshot, choice: .local, isCurrent: { true })
+        let restoredQuestion = try await model.reply(
+            question: "締め切りは金曜日です。いつまでに用意しますか。", history: unrelated,
+            knowledge: snapshot, choice: .local, isCurrent: { true }
+        )
+        let unsupportedCapability = try await model.reply(
+            question: "締め切りは金曜日です。いつまでに原本を用意しますか。", history: unrelated,
+            knowledge: snapshot, choice: .local, isCurrent: { true }
+        )
+        let inventedTime = try await model.reply(
+            question: "締め切りは金曜日です。いつまでに書類を用意しますか。", history: unrelated,
+            knowledge: snapshot, choice: .local, isCurrent: { true }
+        )
+        guard rest?.text == "正午から休みましょうか。", suggestion?.text == "正午から休みませんか。",
+              restoredQuestion == nil, unsupportedCapability == nil, inventedTime == nil else {
+            throw Check("the reply lost a timed suggestion, returned the question or assumed capability")
+        }
+        print("PASS explicit times are used to propose the requested action without assuming capability")
         let tenseChanged = try await model.reply(
             question: "次の会議は水曜日です。何曜日でしたっけ。", history: unrelated,
             knowledge: snapshot, choice: .local, isCurrent: { true }
@@ -538,11 +976,77 @@ private actor Gate {
         guard invitation?.text.contains("共有してください") == true else {
             throw Check("invitation did not get a response")
         }
+        for (preference, expected) in offerPreferences {
+            let approval = try await model.reply(question: offer, history: unrelated + [.init(speaker: "自分", text: preference)],
+                                                 knowledge: snapshot, choice: .local, isCurrent: { true })
+            guard approval?.text == expected else { throw Check("the reply did not respect the user's stated preference") }
+        }
+        print("PASS same offer uses the user's prior preference without retaining unrelated history")
+        for (question, expected) in [
+            ("はじめに自己紹介をしてもいいですか。", "どうぞ、お願いします。"),
+            ("最初に私が資料を説明しましょうか。", "ぜひ聞かせてください。"),
+            ("先にこちらで議事録を共有しましょうか。", "議事録の共有をお願いします。"),
+        ] {
+            let approval = try await model.reply(question: question, history: unrelated, knowledge: snapshot,
+                                                 choice: .local, isCurrent: { true })
+            guard approval?.text == expected else { throw Check("the answer took over or repeated the offer") }
+        }
+        let falseAction = try await model.reply(question: "こちらで資料の画面を共有しましょうか。", history: [],
+                                               knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard falseAction == nil else { throw Check("a completed action was discarded as if it were a courtesy") }
+        let waiting = try await model.reply(question: "少し考えています。", history: [], knowledge: snapshot,
+                                            choice: .local, isCurrent: { true })
+        guard waiting == nil else { throw Check("empty compact answer did not wait") }
+        print("PASS compact local replies wait, approve offers and never echo or take over the proposed action")
+
+        for question in ["私が映像を映しましょうか。", "どんな仕事をしていますか。"] {
+            let unrelated = try await model.reply(question: question, history: [], knowledge: snapshot,
+                                                  choice: .local, isCurrent: { true })
+            guard unrelated == nil else { throw Check("a role reversal or model instruction was displayed") }
+        }
+        let unverifiedReadiness = try await model.reply(question: "申込書を送ってもらえますか。", history: [],
+            knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard unverifiedReadiness == nil else { throw Check("an unsupported claim of readiness was displayed") }
+        let conflictingPreferences = [ConversationLine(speaker: "自分", text: "先に地図を見たいです。"),
+                                      .init(speaker: "相手側", text: "先に写真を見たいです。")]
+        for question in ["写真と地図のどちらを先に見たいですか。", "地図か写真、どちらを先に見たいですか。"] {
+            let ownChoice = try await model.reply(question: question, history: conflictingPreferences, knowledge: snapshot,
+                                                  choice: .local, isCurrent: { true })
+            guard ownChoice?.text == "先に地図を見たいです。" else { throw Check("the user's recorded choice was lost") }
+        }
+        let tentativeChoice = try await model.reply(question: "今日は午前と午後のどちらに説明を聞きたいですか。",
+            history: [.init(speaker: "相手側", text: "午後に説明を聞きたいです。")], knowledge: snapshot, choice: .local,
+            isCurrent: { true })
+        guard tentativeChoice?.text == "午前でお願いできますか。" else { throw Check("an unrecorded preference was asserted") }
+        let factualChoice = try await model.reply(question: "次の会議の日程は午前と午後のどちらに決まりましたか。",
+            history: [], knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard factualChoice == nil else { throw Check("the model guessed the answer to a factual choice") }
+        print("PASS preference uses the user's statement; an unknown choice stays tentative and a fact is never guessed")
+
+        let compactReason = try await model.reply(question: "example/wire#77 の変更理由は何ですか。", history: [],
+                                                  knowledge: snapshot, choice: .local, isCurrent: { true })
+        guard compactReason?.text == "再試行回数は1回ですが、理由はこの資料では確認できません。",
+              compactReason?.citations.first?.hasPrefix(noReason.path) == true else {
+            throw Check("the only source was not reconstructed from the supporting quote")
+        }
+        print("PASS compact reply restores the single legitimate citation while reporting an unconfirmed reason")
         let hurried = try await model.reply(
-            question: "資料を後で送ってもらえますか。", history: unrelated,
+            question: "資料を後で送ってもらえますか？", history: unrelated,
             knowledge: snapshot, choice: .local, isCurrent: { true }
         )
         guard hurried == nil else { throw Check("the response changed the requested deadline") }
+        for (question, answer) in [
+            ("参考資料を後ほど送っていただけますか。", "参考資料は後ほどお送りします。"),
+            ("添付ファイルを確認してもらえますか。", "どのファイルか教えていただけますか。"),
+            ("資料を後で送ってもらえますか。", "資料は後ほどお送りします。"),
+            ("追加資料を後で送ってもらえますか。", "どの資料を送りますか？"),
+        ] {
+            let reply = try await model.reply(question: question, history: unrelated, knowledge: snapshot,
+                                              choice: .local, isCurrent: { true })
+            guard reply?.text == answer else {
+                throw Check("the answer returned the same request or rejected a legitimate clarification")
+            }
+        }
         print("PASS grounded one-sentence format, tense and request timing")
         let punctuation = try await model.reply(
             question: "次の議題に移りましょうか。", history: [], knowledge: snapshot, choice: .local, isCurrent: { true }
