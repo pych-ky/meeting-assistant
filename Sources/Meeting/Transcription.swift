@@ -1,3 +1,5 @@
+// Transcribe live or saved audio and store confirmed speech.
+
 import Foundation
 
 @MainActor
@@ -39,6 +41,7 @@ final class LiveSegment {
         self.notify = notify
     }
 
+    // Start speech recognition with priority for the Zoom channel.
     func open(locale: Locale) async throws {
         for source in [AudioSource.zoom, .mic] {
             do {
@@ -51,11 +54,14 @@ final class LiveSegment {
                     guard let self else { return }
                     let ranges = voiceRanges[source] ?? VoiceRanges()
                     let audible = final.compactMap(ranges.heard)
-                    if source == .zoom { turn?.recognition(audible, partial.compactMap(ranges.heard), through: water) }
                     let lines = audible.filter { !$0.text.isEmpty }.map {
                         Utterance(source: source, segment: number, startFrame: base + $0.start, endFrame: base + $0.end, text: $0.text)
                     }
                     pending += lines
+                    if !lines.isEmpty { onText(lines) }
+                    let remaining = partial.compactMap(ranges.heard)
+                    if source == .zoom { turn?.recognition(audible, remaining, through: water) }
+                    else { turn?.microphoneRecognition(through: water, pending: remaining) }
                 }
             } catch {
                 if source == .zoom { throw error }
@@ -64,15 +70,21 @@ final class LiveSegment {
         }
     }
 
+    // Connect the segment to its meeting record and reply turn.
     func attach(record: MeetingRecord, turn: Turn?) {
         self.record = record
         self.turn = turn
-        turn?.requestFinal = { [weak self] frame in
-            guard let analyzer = self?.analyzers[.zoom] else { return }
-            Task { await analyzer.finalize(through: frame) }
+        turn?.microphoneRecognitionAvailable = analyzers[.mic] != nil
+        turn?.requestFinal = { [weak self] source, frame in
+            guard let analyzer = self?.analyzers[source] else { return }
+            Task { [weak self] in
+                await analyzer.finalize(through: frame)
+                if source == .mic { self?.turn?.microphoneFinalizationCompleted(through: frame) }
+            }
         }
     }
 
+    // Store captured frames and feed them to the speech recognizers.
     func append(_ frames: [CaptureFrame]) async throws {
         guard let record else { return }
         var stereo: [Int16] = []
@@ -98,6 +110,7 @@ final class LiveSegment {
                 catch {
                     analyzers.removeValue(forKey: source)?.cancel()
                     if source == .zoom { turn?.stop(); turn = nil }
+                    else { turn?.microphoneRecognitionAvailable = false }
                     notify(source.label + "の文字起こしを保存時にやり直します（" + error.localizedDescription + "）")
                 }
             }
@@ -105,13 +118,13 @@ final class LiveSegment {
         try await persist()
     }
 
+    // Write finalized utterances whose audio has been accepted.
     private func persist() async throws {
         guard let record, !pending.isEmpty else { return }
         let lines = pending.filter { $0.endFrame <= base + accepted }
         try await record.appendUtterances(lines)
         let ids = Set(lines.map { $0.id(meetingID: record.id) })
         pending.removeAll { ids.contains($0.id(meetingID: record.id)) }
-        onText(lines)
     }
 
     func close() async {

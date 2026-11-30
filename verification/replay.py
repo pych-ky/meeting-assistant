@@ -9,6 +9,19 @@ from terminal import Session
 from timeline import write_timeline
 
 
+class TimedSession(Session):
+    # Record the arrival time and bytes of new terminal output.
+    def read(self, timeout):
+        stream = self.streams["stderr"]
+        start = len(stream)
+        super().read(timeout)
+        if len(stream) != start:
+            event = {"ns": time.monotonic_ns(), "bytes": stream[start:].hex()}
+            with (self.log.parent / "terminal.jsonl").open("a") as log:
+                log.write(json.dumps(event) + "\n")
+
+
+# Replay a fixture and write its scoring and timing records.
 def run(command, fixture, out, cloud=None, trace=False):
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     config = {
@@ -26,7 +39,8 @@ def run(command, fixture, out, cloud=None, trace=False):
     env = dict(MEETING_TEST_CLOCK=str(clock), MEETING_TEST_DISPLAYS=str(displays))
     if trace:
         env["MEETING_TEST_TRACE"] = str(out / "timing.jsonl")
-    with Session(command, out / "config.json", fixture, out / "run", extra_env=env, terminal_output=True) as s:
+    session = TimedSession if trace else Session
+    with session(command, out / "config.json", fixture, out / "run", extra_env=env, terminal_output=True) as s:
         s.wait_for("待機中")
         # Let the small knowledge index finish before testing the warmed path.
         time.sleep(1)

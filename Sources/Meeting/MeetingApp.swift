@@ -1,3 +1,5 @@
+// Run the meeting command and coordinate recording and saving.
+
 import Darwin
 import Foundation
 
@@ -172,6 +174,7 @@ private final class MeetingController {
         return nil
     }
 
+    // Start recording a new or paused meeting.
     private func prepare() {
         phase = .preparing
         recovery?.cancel()
@@ -194,7 +197,9 @@ private final class MeetingController {
                 let input = try capture ?? DeviceInputFactory.make()
                 let base = await record?.lengths().accepted ?? 0
                 let live = LiveSegment(number: number + 1, base: base, onText: { [weak self] lines in
-                    self?.history.append(contentsOf: lines)
+                    guard let self else { return }
+                    history.append(contentsOf: lines)
+                    if let segment { segment.turn?.setHistory(history, base: segment.base) }
                 }, notify: { [terminal] message in terminal.status(message) })
                 opening = live
                 try await live.open(locale: locale)

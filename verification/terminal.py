@@ -192,6 +192,7 @@ def run_waiting_terminal(command, evidence):
     print("PASS idle and Ctrl+C preserve file status flags with shared terminal and redirected stderr")
 
 
+# Verify terminal controls, meeting output, and recovery after interruption.
 def run(command, evidence):
     run_waiting_terminal(command, evidence)
     fixture = evidence / "input"
@@ -262,7 +263,7 @@ def run(command, evidence):
         session.keys(b" ")
         session.wait_for("録音中　")
         deadline = time.monotonic() + 8
-        while not list(config.parent.glob("records/20*/.state/*.pcm")):
+        while not list(config.parent.glob("records/20*/.state/[0-9]*.pcm")):
             assert time.monotonic() < deadline
             time.sleep(0.025)
         os.kill(session.child, signal.SIGKILL)

@@ -1,3 +1,5 @@
+// Index meeting references and select excerpts that support a reply.
+
 import CryptoKit
 import Darwin
 import Foundation
@@ -272,6 +274,29 @@ struct KnowledgeDocument: Codable, Equatable, Sendable {
     var citation: String {
         head == nil ? ([path, title].filter { !$0.isEmpty }.joined(separator: " § ")) :
             "\(URL(fileURLWithPath: path).lastPathComponent) \(version)"
+    }
+
+    // Recognize explicit references to this document.
+    func named(in text: String) -> Bool {
+        let text = normalize(text)
+        if !Set(prKeys(text)).isDisjoint(with: prKeys(title)) { return true }
+        let names = prAliases.values.joined() + [normalize(title)]
+        return names.contains { name in name.count >= 2 && text.contains(name) }
+    }
+
+    // Remove a redundant pull request name before the spoken answer.
+    func removingPRLead(from text: String) -> String {
+        let headingKeys = prKeys(title)
+        guard headingKeys.count == 1, let key = headingKeys.first,
+              let lead = text.firstMatch(of: /^(.{1,64}?)では[、,]?\s*(.+)$/)
+        else { return text }
+        let label = normalize(String(lead.1)).filter { !$0.isWhitespace }
+        let parts = key.components(separatedBy: "/pull/")
+        if label == parts[0] + "#" + parts[1] { return String(lead.2) }
+        guard let named = label.wholeMatch(of: /(.+?)の(?:プルリクエスト|プルリク|pr)#?([0-9〇零一二三四五六七八九十百千万]+)番?/),
+              prNumber(String(named.2)) == parts[1], prAliases[key]?.contains(String(named.1)) == true
+        else { return text }
+        return String(lead.2)
     }
 
     var current: Bool {
@@ -656,6 +681,7 @@ struct KnowledgeSnapshot: Sendable {
         }
     }
 
+    // Find the sources needed to answer the latest turn.
     func search(question: String, history: [ConversationLine]) throws -> KnowledgeResult {
         let text = normalize(question)
         if Self.conversational(text) { return .conversational }
@@ -687,6 +713,22 @@ struct KnowledgeSnapshot: Sendable {
                     }
             }
             var named = try namedDocuments(text)
+            if named.isEmpty, text.contains("何の") || text.contains("どの") {
+                let values = Self.factNumbers(text)
+                if !values.isEmpty {
+                    let terms = Self.factKeywords(text)
+                    for line in history.suffix(6) {
+                        let previous = normalize(line.text)
+                        named += try namedDocuments(previous).filter { doc in
+                            values.isSubset(of: Self.factNumbers(doc.body)) &&
+                                doc.prAliases.values.joined().contains { label in
+                                    previous.contains(label) && !Self.factKeywords(label).isDisjoint(with: terms)
+                                }
+                        }
+                    }
+                    if Set(named.flatMap(\.pr)).count > 1 { return .ambiguous }
+                }
+            }
             if named.isEmpty, ["変え", "変わ", "減ら", "増や", "回数"].contains(where: text.contains) {
                 let terms = Self.factKeywords(text)
                 for line in history.reversed() {
@@ -818,12 +860,13 @@ struct KnowledgeSnapshot: Sendable {
             .contains(where: text.contains)
     }
 
+    // Identify questions that require a fact stated in the conversation.
     static func knownFactQuestion(_ text: String) -> Bool {
         if personalQuestion(text) { return true }
         if asksWho(text) { return true }
         if deadlineCapabilityQuestion(text) != nil { return true }
         let domain = ["会議", "出張", "予定", "参加", "担当", "責任者", "当番", "期限", "日程", "集合",
-                      "訪問", "打ち合わせ", "締め切り", "連絡", "運用", "昼休み", "休憩"]
+                      "訪問", "打ち合わせ", "打ち合せ", "打合わせ", "打合せ", "締め切り", "連絡", "運用", "昼休み", "休憩"]
         guard domain.contains(where: text.contains) else { return false }
         let interrogatives = ["誰", "だれ", "どなた", "いつ", "何時", "何日", "何曜", "どこ", "何人", "何名"]
         if interrogatives.contains(where: text.contains) { return true }
@@ -857,9 +900,10 @@ struct KnowledgeSnapshot: Sendable {
         return Set(knowledgeTerms(text).filter { $0.count >= 2 && !generic.contains($0) })
     }
 
+    // Normalize quantities for comparison across utterances.
     static func factNumbers(_ text: String) -> Set<String> {
         let text = normalize(text)
-        var values = Set(text.matches(of: /([0-9〇零一二三四五六七八九十百千万]+)(時|分|日|人|名|回|件|階|月|席)/)
+        var values = Set(text.matches(of: /([0-9〇零一二三四五六七八九十百千万]+)(時|分|秒|日|人|名|回|件|階|月|席)/)
             .compactMap { match in
                 let literal = String(match.1)
                 return (prNumber(literal) ?? (literal == "0" ? "0" : nil)).map { $0 + match.2 }
@@ -898,12 +942,20 @@ struct KnowledgeSnapshot: Sendable {
         !introductionTerms(text).isEmpty
     }
 
+    // Find the topic the other speaker introduced about their work.
     static func introductionTerms(_ text: String) -> [String] {
         let unpunctuated = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         let asks = ["ですか", "ますか", "でしょうか", "ください"].contains(where: unpunctuated.hasSuffix)
-        let pattern = #"(?:^|(?:です|と申します|こんにちは|初めまして|はじめまして)[。、\s]+)(?:最近|普段|今は|現在|主に)|(?:です|と申します)[。、\s]+(?:今週|今月)は"#
-        guard !asks, !text.hasSuffix("？"), !text.hasSuffix("?"),
-              let introduction = text.range(of: pattern, options: .regularExpression) else { return [] }
+        guard !asks, !text.hasSuffix("？"), !text.hasSuffix("?") else { return [] }
+        let role = text.range(of: #"(?:を担当(?:してい|しており)|の担当です|に携わって|として働いて|を務めて)"#,
+                              options: .regularExpression) != nil
+        let earlier = #"(?:です|と申します|こんにちは|初めまして|はじめまして)[。、\s]+(?:最近|普段|今は|現在|主に|(?:今週|今月)は)"#
+        let recentWork = role ? text.range(of: #"^(?:最近|普段|今は|現在|主に)"#, options: .regularExpression) : nil
+        let nameAndWork = role ? text.range(of: #"^[\p{L}・]{1,18}(?:です|と申します)[。、\s]+"#,
+                                             options: .regularExpression) : nil
+        guard let introduction = text.range(of: earlier, options: .regularExpression) ?? recentWork ?? nameAndWork,
+              prNumbers(text, includeBareNumber: false).isEmpty, commitReferences(text).isEmpty
+        else { return [] }
         let common: Set<String> = ["担当", "仕事", "社員", "取り組", "取り組み", "働い", "活動", "最近", "い", "やっ"]
         return knowledgeTerms(String(text[introduction.upperBound...])).filter {
             !common.contains($0) && $0.count >= 2

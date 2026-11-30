@@ -25,10 +25,23 @@ def summarize(rows):
 
 if __name__ == "__main__":
     rows = json.loads(Path(sys.argv[1]).read_text())
-    replies = [r for r in rows if r["expect"] != "wait"]
-    print(json.dumps({
+    replies = [r for r in rows if r["expect"] != "wait" and r.get("policy") != "optional"]
+    result = {
         "first": summarize(replies[:1]), "warmed": summarize(replies[1:]),
         "warmed_with_sources": summarize([r for r in replies[1:] if r["source"]]),
         "warmed_without_sources": summarize([r for r in replies[1:] if not r["source"]]),
         "incorrect_displays_while_waiting": sum(len(r["observed"]) for r in rows if r["expect"] == "wait"),
-    }, ensure_ascii=False, indent=2))
+    }
+    optional = [r for r in rows if r.get("policy") == "optional"]
+    if optional:
+        result["optional"] = {
+            "waited": sum(not r["observed"] for r in optional),
+            "appropriate": sum(bool(r["observed"]) and r["appropriate"] is True for r in optional),
+            "wrong": sum(bool(r["observed"]) and r["appropriate"] is False for r in optional),
+            "awaiting_review": sum(bool(r["observed"]) and r["appropriate"] is None for r in optional),
+        }
+        result["incorrect_displays_while_waiting"] += sum(
+            event["elapsed_ms"] < r["mic_end_ms"]
+            for r in optional if "mic_end_ms" in r for event in r["observed"]
+        )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
