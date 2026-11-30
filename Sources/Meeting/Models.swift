@@ -748,7 +748,7 @@ struct ModelEngine: Sendable {
         let profile = spoken.range(
             of: #"(?:を担当(?:しています|しております)|の担当です|に(?:勤めて|勤務して)います|で働いています|(?:した)?経験が(?:あります|ある)|したことが(?:あります|ある)|と申します)(?=$|が|ので|から)"#,
             options: .regularExpression) != nil
-        let ownWork = spoken.contains(/(?:^|はい|ええ)(?:私|わたし|僕|ぼく)(?:は|も|が).+(?:に取り組んで|に携わって|に従事して|を手がけて)(?:います|おります)(?:$|が|ので|から)/)
+        let ownWork = spoken.contains(/(?:私|わたし|僕|ぼく)(?:は|も|が).+(?:に取り組んで|に携わって|に従事して|を手がけて)(?:います|おります)(?:$|が|ので|から)/)
         let requested = isRequest(input.question) || ["ください", "お願いします", "してほしいです"]
             .contains(where: comparableSpeech(input.question).hasSuffix)
         let commitsToAction = !isQuestion(text) && ["私が", "わたしが", "こちらで", "こちらから", "までに", "しておきます"]
