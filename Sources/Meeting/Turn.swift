@@ -16,6 +16,7 @@ final class Turn {
     private var finalizedMic: Int64 = 0
     private var pendingMicStart: Int64?
     private var askedMicFinal: Int64 = -1
+    private var completedMicFinalization: Int64 = -1
     var microphoneRecognitionAvailable = false
     private var position: Int64 = 0
     private var lastZoomVoiced = false
@@ -287,23 +288,36 @@ final class Turn {
     // Track whether the preceding microphone speech has been transcribed.
     func microphoneRecognition(through frame: Int64, pending: [SpeechPiece]) {
         let wasReady = microphoneContextReady
+        let wasMissing = microphoneContextMissing
         finalizedMic = frame
         pendingMicStart = pending.lazy.map(\.start).min()
-        if wasReady && !microphoneContextReady { invalidate(clear: !micSpeaking) }
+        if wasReady && (!microphoneContextReady || wasMissing != microphoneContextMissing) {
+            invalidate(clear: !micSpeaking)
+        }
+    }
+
+    // Record the end of a finalization request separately from confirmed speech.
+    func microphoneFinalizationCompleted(through frame: Int64) {
+        completedMicFinalization = max(completedMicFinalization, frame)
+    }
+
+    private var hasPendingMicrophoneContext: Bool {
+        pendingMicStart.map { $0 < precedingMic } == true
     }
 
     private var microphoneContextMissing: Bool {
-        finalizedMic < precedingMic || pendingMicStart.map { $0 < precedingMic } == true
+        finalizedMic < precedingMic || hasPendingMicrophoneContext
     }
 
     private var microphoneContextReady: Bool {
-        !microphoneRecognitionAvailable || !microphoneContextMissing
+        !microphoneRecognitionAvailable ||
+            (!hasPendingMicrophoneContext && max(finalizedMic, completedMicFinalization) >= precedingMic)
     }
 
     // Select the confirmed conversation available to the current turn.
     func setHistory(_ lines: [Utterance], base: Int64) {
         let boundary = base + (startFrame ?? 0)
-        let omitMic = !microphoneRecognitionAvailable && microphoneContextMissing
+        let omitMic = microphoneContextReady && microphoneContextMissing
         guard historyCount != lines.count || historyBoundary != boundary || historyOmitsMic != omitMic else { return }
         historyCount = lines.count
         historyBoundary = boundary
@@ -429,7 +443,7 @@ final class Turn {
                 #endif
                 return
             }
-            guard recognitionReady, microphoneContextReady else {
+            guard recognitionReady else {
                 display = nil
                 return
             }

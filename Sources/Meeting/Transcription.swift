@@ -77,7 +77,10 @@ final class LiveSegment {
         turn?.microphoneRecognitionAvailable = analyzers[.mic] != nil
         turn?.requestFinal = { [weak self] source, frame in
             guard let analyzer = self?.analyzers[source] else { return }
-            Task { await analyzer.finalize(through: frame) }
+            Task { [weak self] in
+                await analyzer.finalize(through: frame)
+                if source == .mic { self?.turn?.microphoneFinalizationCompleted(through: frame) }
+            }
         }
     }
 
