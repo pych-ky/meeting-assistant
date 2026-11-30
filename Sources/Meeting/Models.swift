@@ -283,7 +283,9 @@ struct ModelEngine: Sendable {
                 index == lines.count - 1 || document.named(in: line.text) ? line : nil
             }
         }
-        if let preference { lines = [preference.statement].compactMap { $0 } }
+        if let preference {
+            lines = preference.statement.map { [$0] } ?? history.filter { $0.speaker == "自分" }
+        }
         let required = expectsReply(question)
         var repairEvidence = false
         var repairForm = false
@@ -1318,7 +1320,7 @@ struct ModelEngine: Sendable {
             switch target {
             case "conversation" where local && preference != nil:
                 if preference?.selected == nil {
-                    rule = "提案する方の具体名から書き始め、続けて相手の都合を尋ねる短い一文にする。「候補」という言葉や、選んだ理由は書かない。本人の好みを決めつけない。"
+                    rule = "本人が話した条件に合う方を提案し、相手の都合を尋ねる。具体名から書き始め、「候補」という言葉や選んだ理由は書かない。本人の好みを決めつけない。"
                 } else {
                     rule = "本人が会話で選んだ候補を一つだけ答える。相手の希望を本人の希望として話さない。"
                 }

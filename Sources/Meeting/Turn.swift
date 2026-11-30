@@ -24,7 +24,7 @@ final class Turn {
     private var spokenOver = false
     private var visible = false
     private var readingSuggestion = false
-    private var previousSuppressedSpeechEnd: Int64?
+    private var previousSuppressedSpeech: (end: Int64, text: String)?
     private var finalized: Int64 = 0
     private var finalPieces: [SpeechPiece] = []
     private var partials: [SpeechPiece] = []
@@ -161,7 +161,8 @@ final class Turn {
                     trace("turn_end", detail: "next_turn", fields: ["lastVoiceFrame": lastVoice])
                     traceState = [:]
                     #endif
-                    previousSuppressedSpeechEnd = spokenOver ? lastVoice : nil
+                    let previousText = textThrough >= lastVoice ? text : ""
+                    previousSuppressedSpeech = spokenOver ? (lastVoice, previousText) : nil
                     startFrame = frame.start
                     spokenOver = mic
                     precedingMic = lastMic
@@ -207,8 +208,8 @@ final class Turn {
         guard let startFrame else { return }
         let pieces = (finalPieces + partials).filter { $0.end > startFrame && $0.start < position + 960 }
             .compactMap { piece in
-                if let previousSuppressedSpeechEnd, piece.start < previousSuppressedSpeechEnd, piece.start < startFrame {
-                    return Self.wordsAfterEarlierQuestion(piece, start: startFrame)
+                if let previousSuppressedSpeech, piece.start < previousSuppressedSpeech.end, piece.start < startFrame {
+                    return Self.wordsAfterEarlierSpeech(piece, previousText: previousSuppressedSpeech.text, start: startFrame)
                 }
                 return piece
             }
@@ -266,16 +267,25 @@ final class Turn {
         return marked || explicit ? words + "？" : trimmed
     }
 
-    // Recover a new question when recognition combines it with a suppressed one.
-    private static func wordsAfterEarlierQuestion(_ piece: SpeechPiece, start: Int64) -> SpeechPiece? {
+    // Recover the new turn when recognition combines it with earlier suppressed speech.
+    private static func wordsAfterEarlierSpeech(_ piece: SpeechPiece, previousText: String, start: Int64) -> SpeechPiece? {
         let stops = "。！？!?"
-        guard piece.text.split(whereSeparator: { stops.contains($0) }).count == 2,
-              let boundary = piece.text.firstIndex(where: { stops.contains($0) }) else { return nil }
-        let earlier = piece.text[..<boundary].trimmingCharacters(in: .whitespacesAndNewlines)
-        let mark = piece.text[boundary]
-        guard !earlier.isEmpty,
-              mark == "？" || mark == "?" || (mark == "。" && questionEndings.contains(where: earlier.hasSuffix)) else { return nil }
-        let latest = piece.text[piece.text.index(after: boundary)...].drop(while: { stops.contains($0) })
+        let remainder: Substring
+        if !previousText.isEmpty {
+            let earlier = previousText.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: stops)))
+            guard !earlier.isEmpty, piece.text.hasPrefix(earlier) else { return nil }
+            remainder = piece.text.dropFirst(earlier.count).drop(while: \.isWhitespace)
+            guard let mark = remainder.first, stops.contains(mark) else { return nil }
+        } else {
+            guard piece.text.split(whereSeparator: { stops.contains($0) }).count == 2,
+                  let boundary = piece.text.firstIndex(where: { stops.contains($0) }) else { return nil }
+            let earlier = piece.text[..<boundary].trimmingCharacters(in: .whitespacesAndNewlines)
+            let mark = piece.text[boundary]
+            guard !earlier.isEmpty,
+                  mark == "？" || mark == "?" || (mark == "。" && questionEndings.contains(where: earlier.hasSuffix)) else { return nil }
+            remainder = piece.text[boundary...]
+        }
+        let latest = remainder.drop(while: { stops.contains($0) || $0.isWhitespace })
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !latest.isEmpty else { return nil }
         return SpeechPiece(start: start, end: piece.end, text: latest)
