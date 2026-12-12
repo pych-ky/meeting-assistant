@@ -10,24 +10,29 @@ import subprocess
 from unicodedata import normalize
 
 
+# Load a saved comparison input.
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# Save a comparison result as JSON.
 def write_json(path, value):
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     temp.replace(path)
 
 
+# Fingerprint a file for the comparison manifest.
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# Normalize text for comparing replies.
 def normalize_comparison(text):
     return "".join(char for char in normalize("NFKC", text) if char.isalnum())
 
 
+# Record the source identity of a reference.
 def document_identity(entry):
     path = Path(entry["path"]).expanduser()
     identity = {"path": entry["path"]}
@@ -65,6 +70,7 @@ def document_identity(entry):
     return {**identity, "inventorySha256": hashlib.sha256(json.dumps(files).encode()).hexdigest()}
 
 
+# Prepare a repeatable set of cases from a benchmark run.
 def plan_for(benchmark, source, manifest):
     reviewed = benchmark / "ai-scorecard.json"
     scorecard = reviewed if reviewed.is_file() else benchmark / "scorecard.json"
@@ -81,16 +87,19 @@ def plan_for(benchmark, source, manifest):
                         [line.split(maxsplit=1) for line in manifest.read_text().splitlines()])
         assert all(expected[file] == sha for file, sha in source_hashes.items()), source_hashes
 
+    # Find the shared time range of an utterance and a turn.
     def overlap(turn, line):
         if line["source"] != turn["speaker"]:
             return 0
         return max(0, min(turn["end_ms"] * 48, line["endFrame"]) -
                    max(turn["start_ms"] * 48, line["startFrame"]))
 
+    # Format a line as conversation context.
     def statement(line):
         utterance_id = f"{meeting}:{line['source']}:{line['segment']}:{line['startFrame']}:{line['endFrame']}"
         return {"id": utterance_id, **line}
 
+    # Prepare the input for one comparison case.
     def build(case_id, turn, baseline=False):
         matched = []
         for line in utterances:
@@ -154,6 +163,7 @@ def plan_for(benchmark, source, manifest):
     }
 
 
+# Prepare or execute a comparison in its own output directory.
 def run(benchmark, source, destination, manifest, plan_only=False):
     os.umask(0o077)
     destination.mkdir(parents=True, exist_ok=True)
@@ -176,6 +186,7 @@ def run(benchmark, source, destination, manifest, plan_only=False):
                         str(Path(__file__).with_name("ReplyComparison.swift")), "-o", str(binary)], check=True)
     subprocess.run([str(binary), str(destination)], check=True)
 
+    # Combine results across comparison runs.
     def combine(items):
         return [
             {**case, "results": [

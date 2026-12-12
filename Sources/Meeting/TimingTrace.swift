@@ -1,3 +1,4 @@
+// Record timing events for controlled meeting checks.
 #if MEETING_TESTING
 import Darwin
 import Dispatch
@@ -15,6 +16,7 @@ enum TimingTrace {
         private let context: Context
         private let id: String
 
+        // Record the start of a timed operation.
         fileprivate init(_ name: String, context: Context, detail: String?) {
             self.name = name
             self.context = context
@@ -22,6 +24,7 @@ enum TimingTrace {
             emit(name, context: context, phase: "begin", id: id, detail: detail)
         }
 
+        // Close a span with its result and end time.
         func finish(_ result: String, at ns: UInt64 = DispatchTime.now().uptimeNanoseconds) {
             emit(name, context: context, phase: "end", id: id, detail: result, at: ns)
         }
@@ -45,13 +48,16 @@ enum TimingTrace {
         private let queue = DispatchQueue(label: "meeting.timing-trace", qos: .utility)
         private let descriptor: Int32
 
+        // Open the requested trace destination.
         init?(path: String) {
             descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
             guard descriptor >= 0 else { return nil }
         }
 
+        // Close the trace file descriptor.
         deinit { close(descriptor) }
 
+        // Queue an event for serialization.
         func append(_ event: Event) {
             queue.async { [self] in
                 guard var data = try? JSONEncoder().encode(event) else { return }
@@ -69,22 +75,26 @@ enum TimingTrace {
             }
         }
 
+        // Wait for queued writes to complete.
         func flush() { queue.sync {} }
     }
 
     private static let writer = ProcessInfo.processInfo.environment["MEETING_TEST_TRACE"].flatMap(Writer.init(path:))
     static var enabled: Bool { writer != nil }
 
+    // Record an instantaneous trace event.
     static func point(_ name: String, context: Context? = context, detail: String? = nil,
                       fields: [String: Int64] = [:], at ns: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         emit(name, context: context, detail: detail, fields: fields, at: ns)
     }
 
+    // Start a span when tracing is enabled.
     static func begin(_ name: String, context: Context? = context, detail: String? = nil) -> Span? {
         guard enabled, let context else { return nil }
         return Span(name, context: context, detail: detail)
     }
 
+    // Measure synchronous work and record its outcome.
     static func measure<Value>(_ name: String, detail: String? = nil, _ operation: () throws -> Value) rethrows -> Value {
         guard let span = begin(name, detail: detail) else { return try operation() }
         do {
@@ -97,6 +107,7 @@ enum TimingTrace {
         }
     }
 
+    // Measure asynchronous work and record its outcome.
     static func measure<Value>(_ name: String, detail: String? = nil,
                                isolation: isolated (any Actor)? = #isolation,
                                _ operation: () async throws -> Value) async rethrows -> Value {
@@ -111,6 +122,7 @@ enum TimingTrace {
         }
     }
 
+    // Classify a failure for the timing trace.
     static func outcome(_ error: Error) -> String {
         if error is CancellationError { return "cancelled" }
         if let failure = error as? MeetingModelError {
@@ -126,8 +138,10 @@ enum TimingTrace {
         return "error"
     }
 
+    // Finish pending trace output.
     static func flush() { writer?.flush() }
 
+    // Attach timing and turn metadata to a trace event.
     private static func emit(_ name: String, context: Context?, phase: String? = nil, id: String? = nil,
                              detail: String? = nil, fields: [String: Int64] = [:],
                              at ns: UInt64 = DispatchTime.now().uptimeNanoseconds) {

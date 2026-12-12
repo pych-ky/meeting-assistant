@@ -1,3 +1,4 @@
+// Align microphone and Zoom packets on the recording timeline.
 import Foundation
 
 enum AudioSource: String, Codable, CaseIterable, Sendable {
@@ -46,6 +47,7 @@ final class AudioCapture: @unchecked Sendable {
     private var position: Int64 = 0
     private var recordingError = false
 
+    // Start both audio sources on a common clock.
     func start() async throws {
         try await MicrophoneAudioDevice.authorize()
         try Task.checkCancellation()
@@ -67,13 +69,14 @@ final class AudioCapture: @unchecked Sendable {
             if micRing.lastArrival == 0 {
                 throw CaptureFailure.reason("マイクから音声が届きませんでした。入力機器とマイクの許可を確認してください。")
             }
-            throw CaptureFailure.reason("Zoomから音声が届きませんでした。「スピーカーのテスト」を鳴らしながらSpaceで再試行してください。システムオーディオの録音許可も確認してください。")
+            throw CaptureFailure.reason("Zoomから音声が届きませんでした。「スピーカーのテスト」を鳴らしながら録音をやり直してください。システムオーディオの録音許可も確認してください。")
         } catch {
             _ = stop()
             throw error
         }
     }
 
+    // Collect frames available at the current recording position.
     func drain() throws -> [CaptureFrame] {
         guard origin > 0 else { return [] }
         let now = captureHostTime()
@@ -100,6 +103,7 @@ final class AudioCapture: @unchecked Sendable {
         return try drainCapture(at: frame(at: now))
     }
 
+    // Drain buffered audio through the requested boundary.
     private func drainCapture(at boundary: Int64) throws -> [CaptureFrame] {
         guard micTimeline.gaps.isEmpty, zoomTimeline.gaps.isEmpty else {
             throw CaptureFailure.reason("録音の途中で音声が欠けました。取得済みの音声と欠けた範囲を記録します。")
@@ -108,6 +112,7 @@ final class AudioCapture: @unchecked Sendable {
         return makeFrames(until: lastCommonFrame, flush: false)
     }
 
+    // Stop both devices and report any remaining frames or loss.
     func stop() -> CaptureStop {
         let boundary = captureHostTime()
         microphone?.stop()
@@ -130,6 +135,7 @@ final class AudioCapture: @unchecked Sendable {
         return finishCapture(at: frame(at: boundary), lost: recordingError || micRing.lostSamples || zoomRing.lostSamples)
     }
 
+    // Close the capture interval at its last usable frame.
     private func finishCapture(at boundary: Int64, lost: Bool) -> CaptureStop {
         micTimeline.finish()
         zoomTimeline.finish()
@@ -154,22 +160,26 @@ final class AudioCapture: @unchecked Sendable {
     }
 
     #if MEETING_TESTING
+    // Queue simulated packets for both audio sources.
     private func appendTestPackets(microphone: [CapturePacket], zoom: [CapturePacket]) {
         for packet in microphone { micTimeline.append(packet, at: Double(packet.hostTime)) }
         for packet in zoom { zoomTimeline.append(packet, at: Double(packet.hostTime)) }
     }
 
+    // Read simulated packets through the live capture path.
     func drainTestCapture(microphone: [CapturePacket], zoom: [CapturePacket], boundary: Int64) throws -> [CaptureFrame] {
         appendTestPackets(microphone: microphone, zoom: zoom)
         return try drainCapture(at: boundary)
     }
 
+    // End a simulated session at a controlled boundary.
     func finishTestCapture(microphone: [CapturePacket], zoom: [CapturePacket], boundary: Int64, lost: Bool = true) -> CaptureStop {
         appendTestPackets(microphone: microphone, zoom: zoom)
         return finishCapture(at: boundary, lost: lost)
     }
     #endif
 
+    // Move device packets onto their channel timelines.
     private func acceptPackets() {
         for packet in micRing.read() {
             micTimeline.append(packet, at: Double(frame(at: packet.hostTime)))
@@ -179,15 +189,18 @@ final class AudioCapture: @unchecked Sendable {
         }
     }
 
+    // Convert host time to a recording frame offset.
     private func frame(at time: UInt64) -> Int64 {
         let seconds = time < origin ? -captureSeconds(origin - time) : captureSeconds(time - origin)
         return Int64((seconds * Double(CaptureFrame.rate)).rounded())
     }
 
+    // Measure elapsed capture time in seconds.
     private func secondsSince(_ time: UInt64, until now: UInt64) -> Double {
         time < now ? captureSeconds(now - time) : 0
     }
 
+    // Combine aligned samples from the two channels.
     private func makeFrames(until end: Int64, flush: Bool) -> [CaptureFrame] {
         var frames: [CaptureFrame] = []
         while position < end {
@@ -217,6 +230,7 @@ private struct CaptureTimeline {
     private(set) var discontinuous = false
     private(set) var gaps: [Range<Int64>] = []
 
+    // Place a packet at its expected position in the stream.
     mutating func append(_ packet: CapturePacket, at start: Double) {
         guard !discontinuous else { return }
         if let (previous, previousStart) = pending {
@@ -239,6 +253,7 @@ private struct CaptureTimeline {
         pending = (packet, start)
     }
 
+    // Flush the last pending packet.
     mutating func finish() {
         if let (packet, start) = pending {
             add(packet, start: start, end: start + duration(packet))
@@ -246,16 +261,19 @@ private struct CaptureTimeline {
         }
     }
 
+    // Convert the packet length to recording frames.
     private func duration(_ packet: CapturePacket) -> Double {
         Double(packet.samples.count) * Double(CaptureFrame.rate) / packet.sampleRate
     }
 
+    // Add resampled audio to the channel buffer.
     private mutating func add(_ packet: CapturePacket, start: Double, end: Double) {
         guard end > 0, end > start else { return }
         chunks.append(Chunk(start: start, end: end, samples: packet.samples))
         self.end = max(self.end, Int64(end.rounded(.up)))
     }
 
+    // Consume a frame range from the channel.
     mutating func take(start: Int64, count: Int) -> [Int16] {
         let through = start + Int64(count)
         var result = [Int16](repeating: 0, count: count)
@@ -286,6 +304,7 @@ struct CaptureVoice {
     private static let minimumVoiceRMS = 180.0
     private var remoteHistory: [Double] = []
 
+    // Detect speech activity in a block of samples.
     static func isVoiced(_ samples: [Int16]) -> Bool {
         guard !samples.isEmpty else { return false }
         let squares = samples.reduce(0.0) { sum, value in
@@ -294,15 +313,17 @@ struct CaptureVoice {
         return squares > Double(samples.count) * minimumVoiceRMS * minimumVoiceRMS
     }
 
+    // Check whether microphone activity can be explained by Zoom playback.
     mutating func echoOnly(microphone: [Int16], zoom: [Int16]) -> Bool {
-        let left = Self.decimate(microphone)
         let right = Self.decimate(zoom)
         remoteHistory.append(contentsOf: right)
         let maximumHistory = Self.maximumDelay + right.count
         if remoteHistory.count > maximumHistory {
             remoteHistory.removeFirst(remoteHistory.count - maximumHistory)
         }
-        guard Self.isVoiced(microphone), left.count == right.count, left.count >= 80 else { return false }
+        guard Self.isVoiced(microphone), remoteHistory.contains(where: { $0 != 0 }) else { return false }
+        let left = Self.decimate(microphone)
+        guard left.count == right.count, left.count >= 80 else { return false }
 
         let mean = left.reduce(0, +) / Double(left.count)
         let centered = left.map { $0 - mean }
@@ -332,6 +353,7 @@ struct CaptureVoice {
         return false
     }
 
+    // Reduce the sample count for echo comparison.
     private static func decimate(_ samples: [Int16]) -> [Double] {
         stride(from: 0, to: samples.count, by: Self.decimation).map { start in
             let chunk = samples[start..<min(start + Self.decimation, samples.count)]

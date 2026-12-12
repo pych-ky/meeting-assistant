@@ -5,12 +5,14 @@ import Foundation
 private struct Check: LocalizedError {
     let message: String
     var errorDescription: String? { message }
+    // Preserve a model check failure for the test report.
     init(_ message: String) { self.message = message }
 }
 
 private actor Gate {
     private var checks = 0
 
+    // Run a fixture change on the second check.
     func before(_ mutation: @Sendable () throws -> Void) -> Bool {
         checks += 1
         if checks == 2 {
@@ -19,6 +21,7 @@ private actor Gate {
         return true
     }
 
+    // Advance the simulated call counter.
     func next() -> Int {
         checks += 1
         return checks
@@ -26,6 +29,7 @@ private actor Gate {
 }
 
 @main struct ModelChecks {
+    // Exercise model responses against controlled reference material.
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
         if CommandLine.arguments[2] == "real" {
@@ -1168,6 +1172,7 @@ private actor Gate {
         print("PASS questions, prompt and invented assignments excluded from the final summary")
     }
 
+    // Check the selected live model with synthetic references.
     static func runReal(_ root: URL, commit: String, choice: ModelChoice) async throws {
         let publicFile = root.appendingPathComponent("wire-public.md")
         let privateFile = root.appendingPathComponent("wire-private.md")

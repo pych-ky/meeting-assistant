@@ -1,3 +1,4 @@
+// Buffer callback audio for the recording controller.
 import Synchronization
 
 struct CapturePacket {
@@ -22,13 +23,14 @@ final class CaptureRing: @unchecked Sendable {
     private let arrival = Atomic<UInt64>(0)
     private let overflow = Atomic<Bool>(false)
     private let armed = Atomic<Bool>(false)
-    private let totalFrames = Atomic<Int64>(0)
 
+    // Prepare fixed storage for samples and packet metadata.
     init() {
         storage.initialize(repeating: 0, count: Self.capacity * Self.maxFrames)
         metadata.initialize(repeating: PacketInfo(hostTime: 0, sampleRate: 0, frames: 0), count: Self.capacity)
     }
 
+    // Release the packet and sample buffers.
     deinit {
         metadata.deinitialize(count: Self.capacity)
         metadata.deallocate()
@@ -38,13 +40,11 @@ final class CaptureRing: @unchecked Sendable {
 
     var lastArrival: UInt64 { arrival.load(ordering: .acquiring) }
     var lostSamples: Bool { overflow.load(ordering: .acquiring) }
-    var framesReceived: Int64 { totalFrames.load(ordering: .relaxed) }
 
     // Each input has one producer and one consumer. Release only after copying the entire packet.
     func write(_ samples: UnsafePointer<Float>, frames: Int, stride: Int, hostTime: UInt64, sampleRate: Double) {
         guard frames > 0, sampleRate > 0, hostTime > 0, !lostSamples else { return }
         arrival.store(captureHostTime(), ordering: .releasing)
-        _ = totalFrames.wrappingAdd(Int64(frames), ordering: .relaxed)
         guard armed.load(ordering: .acquiring) else { return }
         let next = head.load(ordering: .relaxed)
         let index = next % Self.capacity
@@ -64,19 +64,21 @@ final class CaptureRing: @unchecked Sendable {
         head.store(next + 1, ordering: .releasing)
     }
 
+    // Clear queued packets and capture status.
     func reset() {
         armed.store(false, ordering: .relaxed)
         head.store(0, ordering: .relaxed)
         tail.store(0, ordering: .relaxed)
         arrival.store(0, ordering: .relaxed)
         overflow.store(false, ordering: .relaxed)
-        totalFrames.store(0, ordering: .relaxed)
     }
 
+    // Enable recording of incoming audio packets.
     func arm() {
         armed.store(true, ordering: .releasing)
     }
 
+    // Drain available packets in capture order.
     func read() -> [CapturePacket] {
         let end = head.load(ordering: .acquiring)
         var next = tail.load(ordering: .relaxed)

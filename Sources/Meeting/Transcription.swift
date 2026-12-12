@@ -5,11 +5,14 @@ import Foundation
 @MainActor
 private final class VoiceRanges {
     private var ranges: [Range<Int64>] = []
+    var lastVoice: Int64? { ranges.last?.upperBound }
+    // Track intervals that contain speech.
     func voiced(from start: Int64, to end: Int64) {
         if let last = ranges.last, start - last.upperBound < 4800 {
             ranges[ranges.count - 1] = last.lowerBound..<end
         } else { ranges.append(start..<end) }
     }
+    // Match a recognition result to detected speech.
     func heard(_ piece: SpeechPiece) -> SpeechPiece? {
         guard piece.end > piece.start else { return nil }
         let range = piece.start..<piece.end
@@ -27,13 +30,13 @@ final class LiveSegment {
     private var record: MeetingRecord?
     var turn: Turn?
     private var analyzers: [AudioSource: SpeechInput] = [:]
-    private var spoken: Set<AudioSource> = []
     private let voiceRanges: [AudioSource: VoiceRanges] = [.mic: VoiceRanges(), .zoom: VoiceRanges()]
     private var pending: [Utterance] = []
-    private var accepted: Int64 = 0
+    private(set) var accepted: Int64 = 0
     private let onText: ([Utterance]) -> Void
     private let notify: (String) -> Void
 
+    // Connect the segment timeline to text and status updates.
     init(number: Int, base: Int64, onText: @escaping ([Utterance]) -> Void, notify: @escaping (String) -> Void) {
         self.number = number
         self.base = base
@@ -84,6 +87,12 @@ final class LiveSegment {
         }
     }
 
+    // Report current speech activity for one source.
+    func speaking(_ source: AudioSource) -> Bool {
+        guard let last = voiceRanges[source]?.lastVoice else { return false }
+        return accepted - last < 14_400
+    }
+
     // Store captured frames and feed them to the speech recognizers.
     func append(_ frames: [CaptureFrame]) async throws {
         guard let record else { return }
@@ -103,7 +112,6 @@ final class LiveSegment {
                 let samples = source == .zoom ? frame.zoom :
                     (frame.echoOnly ? [Int16](repeating: 0, count: frame.microphone.count) : frame.microphone)
                 if CaptureVoice.isVoiced(samples) {
-                    spoken.insert(source)
                     voiceRanges[source]?.voiced(from: frame.start, to: accepted)
                 }
                 do { try analyzers[source]?.feed(samples) }
@@ -127,6 +135,7 @@ final class LiveSegment {
         pending.removeAll { ids.contains($0.id(meetingID: record.id)) }
     }
 
+    // Finish pending recognition for this segment.
     func close() async {
         guard let record else { return }
         let durable = await record.lengths().committed
@@ -151,19 +160,21 @@ final class LiveSegment {
             if base + accepted <= durable {
                 for source in completed where !pending.contains(where: { $0.source == source }) {
                     try await record.markRecognized(source, segment: number, throughFrame: base + accepted,
-                                                    hadSpeech: spoken.contains(source))
+                                                    hadSpeech: voiceRanges[source]?.lastVoice != nil)
                 }
             }
         } catch { notify(error.localizedDescription) }
         analyzers.removeAll()
     }
 
+    // Cancel active transcription work.
     func cancel() {
         turn?.stop()
         analyzers.values.forEach { $0.cancel() }
     }
 }
 
+// Transcribe one channel of a saved audio segment.
 @MainActor
 func transcribeFile(_ audio: StoredAudio, source: AudioSource) async throws -> [Utterance] {
     let locale = try await SpeechInput.locale(install: false)

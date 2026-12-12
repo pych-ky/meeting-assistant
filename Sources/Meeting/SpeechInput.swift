@@ -1,3 +1,4 @@
+// Feed live and recorded speech to the transcription analyzer.
 import AVFoundation
 import CoreMedia
 import Speech
@@ -12,6 +13,7 @@ struct SpeechRevision {
     var pending: [SpeechPiece] = []
     var watermark: Int64 = 0
 
+    // Merge a recognition update through a frame boundary.
     mutating func ingest(_ piece: SpeechPiece?, through frame: Int64) -> [SpeechPiece] {
         if let piece, piece.end > watermark {
             pending.removeAll { $0.start < piece.end && piece.start < $0.end }
@@ -29,6 +31,7 @@ struct SpeechRevision {
 final class SpeechInput {
     typealias Update = @MainActor ([SpeechPiece], [SpeechPiece], Int64) -> Void
 
+    // Resolve the speech locale and any required assets.
     static func locale(install: Bool) async throws -> Locale {
         guard SpeechTranscriber.isAvailable,
               let locale = await SpeechTranscriber.supportedLocale(equivalentTo: .init(identifier: "ja-JP"))
@@ -58,6 +61,7 @@ final class SpeechInput {
     private var cancelled = false
     private var progress = ContinuousClock.now
 
+    // Connect the analyzer, audio converter and result handler.
     private init(analyzer: SpeechAnalyzer, converter: AVAudioConverter,
                  continuation: AsyncStream<AnalyzerInput>.Continuation, update: @escaping Update) {
         self.analyzer = analyzer
@@ -66,6 +70,7 @@ final class SpeechInput {
         self.update = update
     }
 
+    // Start recognition and listen for transcription results.
     static func start(locale: Locale, update: @escaping Update) async throws -> SpeechInput {
         let module = SpeechTranscriber(locale: locale, preset: .timeIndexedProgressiveTranscription)
         let analyzer = SpeechAnalyzer(modules: [module])
@@ -98,8 +103,10 @@ final class SpeechInput {
         return channel
     }
 
+    // Translate a recognition result into a speech update.
     private func receive(_ result: SpeechTranscriber.Result) {
         guard !cancelled else { return }
+        // Convert analyzer time to a sample position.
         func frame(_ time: CMTime) -> Int64 {
             guard time.isNumeric else { return 0 }
             return max(0, CMTimeConvertScale(time, timescale: 48_000, method: .roundHalfAwayFromZero).value)
@@ -111,6 +118,7 @@ final class SpeechInput {
         update(final, revision.pending, revision.watermark)
     }
 
+    // Resample audio for the speech analyzer.
     private func convert(_ input: AVAudioPCMBuffer?, count: Int) throws -> [AnalyzerInput] {
         var outputs: [AnalyzerInput] = []
         // AVAudioConverter consumes this buffer once, then asks for more input.
@@ -137,6 +145,7 @@ final class SpeechInput {
         return outputs
     }
 
+    // Create analyzer inputs from recorded samples.
     private func inputs(_ samples: [Int16]) throws -> [AnalyzerInput] {
         if let failed { throw MeetingError(failed) }
         guard !closed, !samples.isEmpty else { return [] }
@@ -148,6 +157,7 @@ final class SpeechInput {
         return try convert(buffer, count: samples.count)
     }
 
+    // Submit live samples for recognition.
     func feed(_ samples: [Int16]) throws {
         for input in try inputs(samples) {
             guard case .enqueued = continuation.yield(input) else {
@@ -156,6 +166,7 @@ final class SpeechInput {
         }
     }
 
+    // Send an ordered batch to the analyzer.
     private func enqueue(_ batch: [AnalyzerInput]) async throws {
         for input in batch {
             let start = ContinuousClock.now
@@ -174,14 +185,17 @@ final class SpeechInput {
         }
     }
 
+    // Submit stored samples with backpressure.
     func feedFile(_ samples: [Int16]) async throws {
         try await enqueue(inputs(samples))
     }
 
+    // Request final results through a frame boundary.
     func finalize(through frame: Int64) async {
         try? await analyzer.finalize(through: CMTime(value: frame, timescale: 48_000))
     }
 
+    // Drain pending audio and wait for the last result.
     func finish() async throws {
         if let failed { cancel(); throw MeetingError(failed) }
         try await enqueue(convert(nil, count: 960))
@@ -219,6 +233,7 @@ final class SpeechInput {
         update(final, [], submitted)
     }
 
+    // Stop recognition and discard pending work.
     func cancel() {
         cancelled = true
         closed = true

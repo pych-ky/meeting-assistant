@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 
 
+# Compile a storage probe with controlled interruption points.
 def build_probe(root):
     source = Path(__file__).resolve().parents[1] / 'Sources' / 'Meeting'
     test = Path(__file__).with_name('StorageProbe.swift')
@@ -64,6 +65,7 @@ enum Fault {
     return binary
 
 
+# Run a single storage operation and capture its outcome.
 def run(mode, name, *args, ok=True, env=None):
     result = subprocess.run([probe, mode, str(cases / name), *map(str, args)], capture_output=True, text=True,
                             env={**os.environ, **(env or {})}, timeout=30)
@@ -71,11 +73,13 @@ def run(mode, name, *args, ok=True, env=None):
     return result
 
 
+# List the artifacts left by a recording.
 def files(name):
     record, = (cases / name / 'records').glob('20*')
     return record, record / '.state', record / 'audio.m4a', record / 'transcript.md', (cases / name / 'summaries' / (record.name + '.md'))
 
 
+# Check that the expected final files are present.
 def all_final(name, frames, count):
     record, state, audio, transcript, summary = files(name)
     assert transcript.read_text().startswith('[元の音声](audio.m4a)\n')
@@ -91,6 +95,7 @@ def all_final(name, frames, count):
     return {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in [audio, transcript, summary]}
 
 
+# Wait for a storage process at a known checkpoint.
 @contextmanager
 def paused_probe(command, name, point, frames=240_001):
     env = {**os.environ, 'TEST_KILL_AT': point}
@@ -114,11 +119,13 @@ def paused_probe(command, name, point, frames=240_001):
         assert stdout == b'' and process.returncode == -signal.SIGKILL, (stdout, stderr)
 
 
+# Interrupt the probe at the requested save step.
 def kill_at(name, point, command='normal', frames=240_001):
     with paused_probe(command, name, point, frames):
         pass
 
 
+# Check that repeated recovery preserves completed output.
 def recover_twice(name, frames, count, expect_calls=None):
     result = run('recover', name)
     assert result.stdout == ''
@@ -130,6 +137,7 @@ def recover_twice(name, frames, count, expect_calls=None):
     assert hashes == all_final(name, frames, count)
 
 
+# Verify the stored result after capture stops unexpectedly.
 def check_interrupted_capture(mode, expected, frames, *, crash=False):
     if crash:
         kill_at(mode, 'interior-gap', command=mode)
@@ -155,6 +163,7 @@ def check_interrupted_capture(mode, expected, frames, *, crash=False):
     print(f"PASS {mode}: gaps={expected}, saved frames={frames}")
 
 
+# Run storage and recovery checks in temporary directories.
 def main():
     global cases, probe
     parser = argparse.ArgumentParser()

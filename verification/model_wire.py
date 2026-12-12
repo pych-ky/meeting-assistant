@@ -1,3 +1,4 @@
+# Serve controlled responses and check outgoing model requests.
 from collections import Counter
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,9 +10,11 @@ from threading import Thread
 root = Path(sys.argv[1])
 
 class Handler(BaseHTTPRequestHandler):
+    # Suppress routine HTTP server output.
     def log_message(self, *args):
         pass
 
+    # Record one model request and send its fixture response.
     def do_POST(self):
         assert self.path == "/v1/responses"
         assert self.headers.get("Authorization") is None
@@ -50,6 +53,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+# Check the recorded payloads against the expected model scenarios.
 def check_requests():
     records = [json.loads(line) for line in (root / "wire-requests.jsonl").read_text().splitlines()]
     tags = Counter()

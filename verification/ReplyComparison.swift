@@ -1,3 +1,4 @@
+// Compare reply candidates under a shared set of inputs.
 import Foundation
 
 struct ComparisonSource: Codable, Sendable {
@@ -22,10 +23,12 @@ final class ComparisonTrace: @unchecked Sendable {
     private let lock = NSLock()
     private var attempts: [ComparisonAttempt] = []
 
+    // Record the result of a generation attempt.
     func append(_ attempt: ComparisonAttempt) {
         lock.withLock { attempts.append(attempt) }
     }
 
+    // Read the attempts collected so far.
     func snapshot() -> [ComparisonAttempt] {
         lock.withLock { attempts }
     }
@@ -63,6 +66,7 @@ private struct ComparisonResult: Codable {
 
 @main
 private struct ReplyComparison {
+    // Run the requested comparison plan.
     static func main() async throws {
         let output = URL(fileURLWithPath: CommandLine.arguments[1])
         let plan = try JSONDecoder().decode(
@@ -104,10 +108,12 @@ private struct ReplyComparison {
         }
     }
 
+    // Resolve the destination of a comparison result.
     private static func target(_ directory: URL, _ item: ComparisonInput, _ variant: ComparisonInput.Variant) -> URL {
         directory.appendingPathComponent("\(item.caseID)-\(variant.name).json")
     }
 
+    // Generate a reply for one input and model variant.
     private static func generate(_ item: ComparisonInput, _ variant: ComparisonInput.Variant, engine: ModelEngine,
                                  snapshot: KnowledgeSnapshot) async throws -> ComparisonResult {
         guard let question = variant.text, !question.isEmpty else {

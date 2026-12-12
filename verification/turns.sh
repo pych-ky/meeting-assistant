@@ -1,4 +1,5 @@
 #!/bin/sh
+# Build and run turn checks in a temporary terminal.
 set -eu
 cd "$(dirname "$0")/.."
 out=$(mktemp -d "${TMPDIR:-/tmp}/meeting-turns.XXXXXX")

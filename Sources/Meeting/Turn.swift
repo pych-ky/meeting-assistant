@@ -43,6 +43,9 @@ final class Turn {
     private var changedAt = ContinuousClock.now
     private var questionChangedAt = ContinuousClock.now
     private var generation: Task<Void, Never>?
+    var preparingReply: Bool {
+        generation != nil && !lastZoomVoiced && !visible && (deadline.map { .now < $0 } ?? false)
+    }
     private var previousGeneration: Task<Void, Never>?
     private var display: Task<Void, Never>?
     private var version = 0
@@ -61,6 +64,7 @@ final class Turn {
         return TimingTrace.Context(stream: traceStream, turnFrame: startFrame, revision: version)
     }
 
+    // Record a timing event for the active turn.
     private func trace(_ event: String, detail: String? = nil, fields: [String: Int64] = [:]) {
         TimingTrace.point(event, context: traceContext, detail: detail, fields: fields)
     }
@@ -90,6 +94,7 @@ final class Turn {
     }
     #endif
 
+    // Connect reply generation to the selected model, references and display.
     init(engine: ModelEngine, choice: ModelChoice, snapshot: KnowledgeSnapshot?, terminal: Terminal) {
         self.engine = engine
         self.choice = choice
@@ -335,7 +340,7 @@ final class Turn {
         // Untranscribed recent speech may supersede an older statement by the user.
         let input = lines.filter { $0.endFrame <= boundary && (!omitMic || $0.source != .mic) }.sorted { $0.startFrame < $1.startFrame }
             .suffix(6).map { ConversationLine(speaker: $0.source.label, text: $0.text) }
-        if history.map({ [$0.speaker, $0.text] }) != input.map({ [$0.speaker, $0.text] }) {
+        if history != input {
             history = input
             #if MEETING_TESTING
             trace("cancel_revision", detail: "history_changed")
@@ -392,6 +397,7 @@ final class Turn {
                   fields: ["lastVoiceFrame": lastVoice, "positionFrame": position])
             #endif
             generation = Task { [weak self, engine, choice, snapshot] in
+                defer { if let self, self.version == stamp { self.generation = nil } }
                 do {
                     #if MEETING_TESTING
                     let wait = previous == nil ? nil : TimingTrace.begin("previous_reply", context: attempt)
@@ -487,6 +493,7 @@ final class Turn {
 }
 
 #if MEETING_TESTING
+// Capture displayed replies and citations for verification.
 @MainActor
 private func testDisplay(_ text: String, citations: [String], at: UInt64) {
     guard let path = ProcessInfo.processInfo.environment["MEETING_TEST_DISPLAYS"],
