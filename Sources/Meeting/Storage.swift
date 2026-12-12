@@ -1,3 +1,4 @@
+// Persist audio, transcripts and summaries across interruptions.
 import Darwin
 import Foundation
 
@@ -8,10 +9,12 @@ struct Utterance: Codable, Sendable {
     var endFrame: Int64
     var text: String
 
+    // Identify a transcript entry by meeting, channel and frame range.
     func id(meetingID: String) -> String {
         "\(meetingID):\(source.rawValue):\(segment):\(startFrame):\(endFrame)"
     }
 
+    // Format a recording position as elapsed time.
     static func time(at frame: Int64) -> String {
         let seconds = frame / 48_000
         return String(format: "%02d:%02d:%02d", Int(seconds / 3_600), Int(seconds / 60 % 60), Int(seconds % 60))
@@ -31,6 +34,7 @@ struct StoredAudio: Sendable {
 
     fileprivate var endFrame: Int64 { startFrame + frameCount }
 
+    // Separate the interleaved microphone and Zoom samples.
     static func channels(of data: Data) throws -> (mic: [Int16], zoom: [Int16]) {
         guard data.count.isMultiple(of: 4) else {
             throw StorageError.problem("ステレオPCMのフレームが不完全です")
@@ -48,6 +52,7 @@ struct StoredAudio: Sendable {
         return (mic, zoom)
     }
 
+    // Detect speech in the requested channel.
     fileprivate func hasSpeech(from source: AudioSource) throws -> Bool {
         var voice = CaptureVoice()
         for url in chunks {
@@ -94,6 +99,7 @@ enum StorageError: LocalizedError {
 private final class RecordingLock: @unchecked Sendable {
     private let descriptor: Int32
 
+    // Acquire exclusive access to a meeting directory.
     init(directory: URL) throws {
         let url = directory.appending(path: ".meeting.lock")
         let opened = Darwin.open(url.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -109,6 +115,7 @@ private final class RecordingLock: @unchecked Sendable {
         descriptor = opened
     }
 
+    // Release the recording lock.
     deinit { Darwin.close(descriptor) }
 }
 
@@ -117,6 +124,7 @@ struct MeetingStorage: Sendable {
     private let summaries: URL
     private let lock: RecordingLock
 
+    // Resolve storage locations for recordings and summaries.
     init(recordsDir: URL, summariesDir: URL) throws {
         guard !recordsDir.path.contains(where: \.isNewline), !summariesDir.path.contains(where: \.isNewline) else {
             throw StorageError.problem("記録先と要約先に改行は使えません")
@@ -134,6 +142,7 @@ struct MeetingStorage: Sendable {
         }
     }
 
+    // Start a new meeting record.
     func create() throws -> MeetingRecord {
         let now = Date()
         let formatter = DateFormatter()
@@ -166,6 +175,7 @@ struct MeetingStorage: Sendable {
         }
     }
 
+    // Find unfinished meetings available for recovery.
     func recoverable(report: (String) -> Void = { _ in }) throws -> [MeetingRecord] {
         let directories = try StorageFiles.fileManager.contentsOfDirectory(
             at: records,
@@ -249,6 +259,7 @@ private struct MeetingManifest: Codable, Sendable {
     var recognition: [RecognitionProgress] = []
     var artifacts: [Artifact: ArtifactProof] = [:]
     var captureGaps: [RecordedCaptureGap]?
+    var bookmarks: [Int64]?
 }
 
 actor MeetingRecord {
@@ -257,7 +268,7 @@ actor MeetingRecord {
     nonisolated let transcript: URL
     nonisolated let summary: URL
 
-    fileprivate static let transcriptHeader = "[元の音声](audio.m4a)\n\n"
+    static let transcriptHeader = "[元の音声](audio.m4a)\n\n"
 
     private let state: URL
     private let manifestURL: URL
@@ -270,6 +281,7 @@ actor MeetingRecord {
     private var pending = Data()
     private var finishing = false
 
+    // Open a locked record with its saved progress.
     fileprivate init(directory: URL, manifest: MeetingManifest, lock: RecordingLock, utterances: [String: Utterance]?) {
         id = manifest.meetingID
         self.directory = directory
@@ -284,15 +296,35 @@ actor MeetingRecord {
         self.utterances = utterances
     }
 
+    // Report received and committed audio lengths.
     func lengths() -> (accepted: Int64, committed: Int64) {
         let committed = manifest.committedThrough
         return (committed + Int64(pending.count / 4), committed)
     }
 
+    // Check whether the meeting still accepts writes.
     func checkWritable() throws {
         try saveManifest()
     }
 
+    // Mark the current recording position.
+    func bookmark() throws -> Int64? {
+        let frame = lengths().accepted
+        guard frame > 0, manifest.bookmarks?.last.map({ $0 / 48_000 }) != frame / 48_000 else { return nil }
+        let previous = manifest.bookmarks
+        manifest.bookmarks = (previous ?? []) + [frame]
+        do {
+            // Flushing audio also saves the bookmark in the same manifest.
+            if pending.isEmpty { try saveManifest() }
+            else { try flush() }
+        } catch {
+            manifest.bookmarks = previous
+            throw error
+        }
+        return frame
+    }
+
+    // Record missing audio relative to the segment start.
     func noteCaptureGaps(_ gaps: [CaptureGap], segment: Int, base: Int64) throws {
         guard !gaps.isEmpty else { return }
         let previous = manifest.captureGaps
@@ -306,6 +338,7 @@ actor MeetingRecord {
         catch { manifest.captureGaps = previous; throw error }
     }
 
+    // Buffer incoming audio for the active segment.
     func appendPCM(_ interleaved: Data, segment newSegment: Int) throws {
         guard !finishing, interleaved.count.isMultiple(of: 4),
               newSegment >= 0, segment.map({ newSegment >= $0 }) ?? true else {
@@ -326,6 +359,7 @@ actor MeetingRecord {
         }
     }
 
+    // Commit the remaining audio samples.
     func flush() throws {
         guard let segment, !pending.isEmpty else { return }
         do {
@@ -336,6 +370,7 @@ actor MeetingRecord {
         }
     }
 
+    // Write a complete block and advance the recorded length.
     private func commitPCM(bytes: Int, segment: Int) throws {
         let data = Data(pending.prefix(bytes))
         let chunk = PCMChunk(segment: segment, start: manifest.committedThrough, data: data, directory: state)
@@ -345,10 +380,12 @@ actor MeetingRecord {
         try saveManifest()
     }
 
+    // Persist the current meeting state.
     private func saveManifest() throws {
         try StorageFiles.atomic(JSONEncoder().encode(manifest), to: manifestURL)
     }
 
+    // Save newly recognized speech.
     func appendUtterances(_ new: [Utterance]) throws {
         guard !finishing else { return }
         var existing = try loadUtterances()
@@ -371,12 +408,14 @@ actor MeetingRecord {
         try StorageFiles.append(Data(added.map(\.markdown).joined().utf8), to: transcript)
     }
 
+    // Update recognition progress for a channel.
     func markRecognized(_ source: AudioSource, segment: Int, throughFrame: Int64, hadSpeech: Bool) throws {
         guard !finishing else { return }
         setProgress(source, segment: segment, through: throughFrame, hadSpeech: hadSpeech)
         try saveManifest()
     }
 
+    // Track the last recognized frame in each segment.
     private func setProgress(_ source: AudioSource, segment: Int, through: Int64, hadSpeech: Bool) {
         if let index = manifest.recognition.firstIndex(where: { $0.segment == segment && $0.source == source }) {
             manifest.recognition[index].throughFrame = max(manifest.recognition[index].throughFrame, through)
@@ -386,6 +425,7 @@ actor MeetingRecord {
         }
     }
 
+    // Encode utterances for the transcript journal.
     private func encode(_ values: [Utterance]) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
@@ -397,6 +437,7 @@ actor MeetingRecord {
         return result
     }
 
+    // Read the journal into a collection keyed by utterance ID.
     private func loadUtterances() throws -> [String: Utterance] {
         if let utterances { return utterances }
         var loaded: [String: Utterance] = [:]
@@ -424,6 +465,7 @@ actor MeetingRecord {
         return loaded
     }
 
+    // Replace the transcript journal with the revised entries.
     private func replaceUtterances(with values: [Utterance]) throws {
         var unique: [String: Utterance] = [:]
         for value in values { unique[value.id(meetingID: id)] = value }
@@ -431,6 +473,7 @@ actor MeetingRecord {
         utterances = unique
     }
 
+    // Order utterances for transcript output.
     private func sorted(_ values: some Sequence<Utterance>) -> [Utterance] {
         values.sorted {
             ($0.startFrame, $0.source == .mic ? 0 : 1, $0.endFrame) <
@@ -439,6 +482,7 @@ actor MeetingRecord {
     }
 
     private var gapDescription: String {
+        // Format the time of a transcript item.
         func stamp(_ frame: Int64) -> String {
             Utterance.time(at: frame) + String(format: ".%03d", Int(frame % 48_000 / 48))
         }
@@ -448,12 +492,44 @@ actor MeetingRecord {
         }.joined(separator: "、")
     }
 
+    // Render transcript text with bookmarks.
     private func render(_ values: some Sequence<Utterance>) -> Data {
         let gaps = gapDescription
         let notice = gaps.isEmpty ? "" : "> 録音の一部が欠けています（\(gaps)）\n\n"
-        return Data((Self.transcriptHeader + notice + sorted(values).map(\.markdown).joined()).utf8)
+        var text = Self.transcriptHeader + notice
+        var marks = (manifest.bookmarks ?? [])[...]
+        // Include marks that precede the next utterance.
+        func insertBookmarks(through frame: Int64) {
+            while let mark = marks.first, mark <= frame {
+                if !text.hasSuffix("\n\n") { text += "\n" }
+                text += "> [\(Utterance.time(at: mark))] しおり\n\n"
+                marks = marks.dropFirst()
+            }
+        }
+        for value in sorted(values) {
+            insertBookmarks(through: value.startFrame)
+            text += value.markdown
+        }
+        insertBookmarks(through: manifest.committedThrough)
+        return Data(text.utf8)
     }
 
+    // Collect the transcript context for saved marks.
+    private func bookmarkSection(_ source: [Utterance]) -> String {
+        guard let marks = manifest.bookmarks, !marks.isEmpty else { return "" }
+        let items = marks.map { frame in
+            let stamp = "- [\(Utterance.time(at: frame))]"
+            guard let line = source.last(where: { $0.startFrame < frame }), frame - line.endFrame <= 480_000 else {
+                return stamp
+            }
+            let text = line.text.components(separatedBy: .newlines).joined(separator: " ")
+            let excerpt = text.count > 100 ? text.prefix(100) + "…" : text[...]
+            return "\(stamp) \(line.source.label)「\(excerpt)」"
+        }
+        return "\n## しおり\n\n" + items.joined(separator: "\n") + "\n"
+    }
+
+    // Read the audio chunks available for recovery.
     private func readChunks() throws -> [PCMChunk] {
         let files = try StorageFiles.fileManager.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
         let chunks = try files
@@ -485,6 +561,7 @@ actor MeetingRecord {
         return chunks
     }
 
+    // Build transcription inputs from committed chunks.
     private func recognitionInputs(_ chunks: [PCMChunk]) -> [StoredAudio] {
         Dictionary(grouping: chunks, by: \.segment)
             .sorted { $0.key < $1.key }
@@ -494,6 +571,7 @@ actor MeetingRecord {
             }
     }
 
+    // Trim reported audio gaps to the stored recording.
     private func clipCaptureGaps(to inputs: [StoredAudio]) throws {
         guard let gaps = manifest.captureGaps, !gaps.isEmpty else { return }
         let inputBySegment = Dictionary(uniqueKeysWithValues: inputs.map { ($0.segment, $0) })
@@ -511,6 +589,7 @@ actor MeetingRecord {
         }
     }
 
+    // Check whether an utterance belongs to an audio segment.
     private func contains(_ value: Utterance, in input: StoredAudio) -> Bool {
         value.segment == input.segment &&
         value.startFrame >= input.startFrame &&
@@ -518,6 +597,7 @@ actor MeetingRecord {
         value.endFrame > value.startFrame
     }
 
+    // Complete transcription for any outstanding audio.
     private func finishRecognition(
         inputs: [StoredAudio],
         recognize: @Sendable (StoredAudio, AudioSource) async throws -> [Utterance]
@@ -579,6 +659,7 @@ actor MeetingRecord {
         return sorted(try loadUtterances().values)
     }
 
+    // Check an existing output against its recorded identity.
     private func matches(_ artifact: Artifact, at url: URL, frames: Int64, inputHash: String? = nil) throws -> Bool {
         guard let proof = manifest.artifacts[artifact],
               proof.frames == frames,
@@ -594,6 +675,7 @@ actor MeetingRecord {
         return true
     }
 
+    // Publish an artifact and record its completion.
     private func complete(
         _ artifact: Artifact,
         at url: URL,
@@ -614,6 +696,7 @@ actor MeetingRecord {
         try saveManifest()
     }
 
+    // Remove leftover staging files belonging to this recording.
     private func discardTemporaries(in directory: URL, prefixes: [String]) throws {
         let files = try StorageFiles.fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         for file in files where file.lastPathComponent.contains(".partial.") &&
@@ -623,6 +706,7 @@ actor MeetingRecord {
         }
     }
 
+    // Remove the intermediate audio chunks.
     private func discardPCM() throws {
         let files = try StorageFiles.fileManager.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
         for file in files where (try? PCMChunk(url: file)) != nil && file.pathExtension == "pcm" {
@@ -635,6 +719,32 @@ actor MeetingRecord {
         StorageFiles.digest(Data("\(manifest.recordPath)\n\(id)".utf8))
     }
 
+    // Prepare the saved audio and identify its inputs.
+    private func prepareAudio() throws -> (inputs: [StoredAudio], hash: String) {
+        let chunks = try readChunks()
+        let frames = manifest.committedThrough
+        let pcmHash = StorageFiles.digest(Data(chunks.map(\.hash).joined().utf8))
+        if try !matches(.audio, at: audio, frames: frames, inputHash: pcmHash) {
+            try complete(.audio, at: audio, frames: frames, inputHash: pcmHash) { output in
+                try StorageFiles.makeAudio(chunks: chunks, frames: frames, output: output)
+            }
+        }
+        let inputs = recognitionInputs(chunks)
+        try clipCaptureGaps(to: inputs)
+        return (inputs, pcmHash)
+    }
+
+    // Leave the transcript unpublished so normal recovery can transcribe the original PCM.
+    func saveForLater() throws -> URL {
+        try flush()
+        _ = try prepareAudio()
+        let notice = "> 文字起こしは保留中です。次回起動時にこのMacで再試行します。\n"
+        try StorageFiles.atomic(render([]) + Data(notice.utf8), to: transcript)
+        if !gapDescription.isEmpty { throw StorageError.captureIncomplete(transcript: transcript, ranges: gapDescription) }
+        return audio
+    }
+
+    // Complete the recording and its derived files.
     func finish(
         recognize: @Sendable (StoredAudio, AudioSource) async throws -> [Utterance],
         summarize: @Sendable (String, [Utterance]) async throws -> String
@@ -652,20 +762,12 @@ actor MeetingRecord {
         let existingTranscript = try matches(.transcript, at: transcript, frames: frames)
         var values: [Utterance]?
         if !existingAudio || !existingTranscript || frames == 0 {
-            let chunks = try readChunks()
+            let prepared = try prepareAudio()
             frames = manifest.committedThrough
-            let pcmHash = StorageFiles.digest(Data(chunks.map(\.hash).joined().utf8))
-            if try !matches(.audio, at: audio, frames: frames, inputHash: pcmHash) {
-                try complete(.audio, at: audio, frames: frames, inputHash: pcmHash) { output in
-                    try StorageFiles.makeAudio(chunks: chunks, frames: frames, output: output)
-                }
-            }
-            let inputs = recognitionInputs(chunks)
-            try clipCaptureGaps(to: inputs)
-            let recognized = try await finishRecognition(inputs: inputs, recognize: recognize)
+            let recognized = try await finishRecognition(inputs: prepared.inputs, recognize: recognize)
             values = recognized
             let data = render(recognized)
-            try complete(.transcript, at: transcript, frames: frames, inputHash: pcmHash) { output in
+            try complete(.transcript, at: transcript, frames: frames, inputHash: prepared.hash) { output in
                 try StorageFiles.write(data, to: output)
             }
         }
@@ -712,7 +814,7 @@ actor MeetingRecord {
                 throw StorageError.problem("要約が空でした")
             }
             try complete(.summary, at: summary, frames: frames, inputHash: transcriptProof.digest) { output in
-                try StorageFiles.write(Data((marker + "\n" + markdown).utf8), to: output)
+                try StorageFiles.write(Data((marker + "\n" + markdown + bookmarkSection(source)).utf8), to: output)
             }
         } catch {
             try Task.checkCancellation()

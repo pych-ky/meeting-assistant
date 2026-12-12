@@ -1,3 +1,4 @@
 #!/bin/sh
+# Launch the local meeting app with the supplied command-line options.
 set -eu
 exec "$(dirname "$0")/.build/Meeting.app/Contents/MacOS/Meeting" "$@"

@@ -1,9 +1,11 @@
+// Exercise saving and recovery with synthetic audio.
 import AVFoundation
 import Darwin
 import Foundation
 
 @main
 struct Probe {
+    // Create a stereo sample block with distinct microphone and Zoom tones.
     static func audio(frames: Int, silent: Bool = false) -> Data {
         var result = Data()
         let samples: [Int16] = (0..<frames).flatMap { i in
@@ -15,10 +17,12 @@ struct Probe {
         return result
     }
 
+    // Signal a checkpoint to the controlling process.
     static func say(_ message: String) {
         FileHandle.standardError.write(Data((message + "\n").utf8))
     }
 
+    // Return controlled recognition results for stored audio.
     static func recognize(_ input: StoredAudio, _ source: AudioSource) async throws -> [Utterance] {
         say("recognize \(input.segment) \(source.rawValue)")
         let mode = ProcessInfo.processInfo.environment["TEST_RECOGNIZE"]
@@ -33,6 +37,7 @@ struct Probe {
         )]
     }
 
+    // Simulate summary generation at the requested checkpoint.
     static func summarize(_ id: String, _ values: [Utterance]) async throws -> String {
         say("summarize \(id) \(values.count)")
         if ProcessInfo.processInfo.environment["TEST_SUMMARIZE"] == "fail" {
@@ -41,6 +46,7 @@ struct Probe {
         return "## 要点\n\n" + values.map(\.text).joined(separator: "\n") + "\n"
     }
 
+    // Check echo classification with synthetic channels.
     static func verifyEcho() {
         let remote = (0..<960).map { Int16(7_000 * sin(2 * .pi * Double($0) / 48)) }
         let myself = (0..<960).map { Int16(2_800 * sin(2 * .pi * Double($0) / 120)) }
@@ -59,6 +65,7 @@ struct Probe {
         var jitter = false
         var shortTail = false
 
+        // Select a capture scenario for the probe.
         init(_ mode: String) {
             switch mode {
             case "capture-interior-zoom": source = .zoom
@@ -81,6 +88,7 @@ struct Probe {
             }
         }
 
+        // Construct input packets for one audio source.
         func packets(for channel: AudioSource) -> [CapturePacket] {
             let end = max(7680, boundary)
             let starts = stride(from: Int64(0), to: end, by: 960)
@@ -105,6 +113,7 @@ struct Probe {
         }
     }
 
+    // Exercise a gap inside a recording.
     static func captureInterior(_ record: MeetingRecord, mode: String) async throws {
         let fixture = InteriorFixture(mode)
         let mic = fixture.packets(for: .mic)
@@ -150,7 +159,9 @@ struct Probe {
         }
     }
 
+    // Exercise recording loss at the capture boundary.
     static func captureLoss(_ record: MeetingRecord, silent: Bool, resume: Bool) async throws {
+        // Build a packet with controlled timing and amplitude.
         func packet(at frame: UInt64, amplitude: Float) -> CapturePacket {
             CapturePacket(hostTime: frame, sampleRate: 48_000, samples: Array(repeating: amplitude, count: 960))
         }
@@ -187,6 +198,7 @@ struct Probe {
         }
     }
 
+    // Run the selected storage operation in the fixture directory.
     static func main() async {
         let arguments = CommandLine.arguments
         let command = arguments[1]

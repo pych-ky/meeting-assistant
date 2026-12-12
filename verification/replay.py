@@ -58,6 +58,7 @@ def run(command, fixture, out, cloud=None, trace=False):
     return result
 
 
+# Collect the replay results for scoring.
 def scorecard(fixture, out):
     clock = out / "origin"
     displays = out / "displays.jsonl"

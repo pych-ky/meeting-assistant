@@ -6,6 +6,7 @@ import statistics
 import sys
 
 
+# Summarize the scores from a replay.
 def summarize(rows):
     correct = [r["observed"][0]["delay_ms"] for r in rows if r["appropriate"] is True and r["observed"]]
     n = len(rows)

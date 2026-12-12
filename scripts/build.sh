@@ -1,4 +1,5 @@
 #!/bin/sh
+# Build and package the meeting executable for local use.
 set -eu
 cd "$(dirname "$0")/.."
 swift build -c release --product Meeting

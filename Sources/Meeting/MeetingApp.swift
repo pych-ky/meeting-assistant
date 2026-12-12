@@ -5,11 +5,16 @@ import Foundation
 
 @main
 struct MeetingCommand {
+    // Start the command and report startup failures.
     @MainActor static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments == ["--help"] { print(Configuration.help); return }
         do {
             let config = try Configuration(arguments)
+            if let query = config.search {
+                try search(query, in: config.recordsDir)
+                return
+            }
             _ = umask(0o077)
             let terminal = try Terminal()
             defer { terminal.restore() }
@@ -33,6 +38,37 @@ struct MeetingCommand {
             Darwin.exit(2)
         }
     }
+
+    // Search without opening recording devices, acquiring the lock or starting recovery.
+    @MainActor private static func search(_ query: String, in records: URL) throws {
+        let directories = try StorageFiles.nameExists(records) ? FileManager.default.contentsOfDirectory(
+            at: records, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) : []
+        var found = false
+        for directory in directories.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+            let file = directory.appending(path: "transcript.md")
+            guard StorageFiles.regularDirectory(directory), StorageFiles.regularFile(file) else { continue }
+            let text: String
+            do { text = try String(contentsOf: file, encoding: .utf8) }
+            catch {
+                FileHandle.standardError.write(Data(("読み取れません " + Terminal.safe(file.path) + "\n").utf8))
+                continue
+            }
+            guard text.hasPrefix(MeetingRecord.transcriptHeader) else { continue }
+            let matches = autoreleasepool {
+                (text as NSString).components(separatedBy: .newlines).dropFirst().filter { line in
+                    (line.hasPrefix("[") || line.hasPrefix("> [")) &&
+                        line.range(of: query, options: [.caseInsensitive, .widthInsensitive]) != nil
+                }
+            }
+            guard !matches.isEmpty else { continue }
+            if found { print() }
+            print(Terminal.safe(file.path))
+            for line in matches { print("  " + Terminal.safe(line)) }
+            found = true
+        }
+        if !found { FileHandle.standardError.write(Data("該当する発言やしおりはありません\n".utf8)) }
+    }
 }
 
 @MainActor
@@ -54,10 +90,12 @@ private final class MeetingController {
     private var capture: (any RecordingInput)?
     private var segment: LiveSegment?
     private var record: MeetingRecord?
+    private var audioOnly = false
     private var number = 0
     private var history: [Utterance] = []
     private var snapshot: KnowledgeSnapshot?
 
+    // Connect session settings, storage and the terminal.
     init(config: Configuration, terminal: Terminal) throws {
         self.config = config
         self.terminal = terminal
@@ -80,6 +118,7 @@ private final class MeetingController {
         }
     }
 
+    // Drive the meeting session from terminal input.
     func run() async {
         terminal.status("返答 " + config.replyName + " ／ 要約 " + config.summaryName)
         if case .openAI = config.reply { terminal.status("OpenAIに返答用の今回と直近の発言、個別に許可した資料の抜粋を送信します") }
@@ -89,7 +128,9 @@ private final class MeetingController {
         idle()
         Task {
             do { _ = try await SpeechInput.locale(install: false) }
-            catch { terminal.status(error.localizedDescription) }
+            catch {
+                if phase == .idle { terminal.status(error.localizedDescription) }
+            }
         }
         let inventory = Task.detached(priority: .utility) { [storage] in
             var diagnostics: [String] = []
@@ -105,15 +146,16 @@ private final class MeetingController {
         }
         while true {
             for key in terminal.readKeys() {
-                if key == 32 {
-                    switch phase {
-                    case .idle, .paused: prepare()
-                    case .recording: await stopRecording(save: false)
-                    default: break
-                    }
-                } else if key == 10 || key == 13 {
-                    if phase == .recording { await stopRecording(save: true) }
-                    else if phase == .paused { save() }
+                switch (phase, key) {
+                case (.idle, .space), (.paused, .space): prepare()
+                case (.idle, .recordAudio):
+                    audioOnly = true
+                    prepare()
+                case (.recording, .space): await stopRecording(save: false)
+                case (.recording, .enter): await stopRecording(save: true)
+                case (.paused, .enter): save()
+                case (.recording, .bookmark), (.paused, .bookmark): await addBookmark()
+                default: break
                 }
             }
             if phase == .recording, let segment, let capture {
@@ -124,6 +166,10 @@ private final class MeetingController {
                     try await segment.append(frames)
                     segment.turn?.setHistory(history, base: segment.base)
                     segment.turn?.tick()
+                    if !frames.isEmpty {
+                        terminal.activity(frame: segment.base + segment.accepted, mic: segment.speaking(.mic),
+                                          zoom: segment.speaking(.zoom), preparing: segment.turn?.preparingReply == true)
+                    }
                 } catch {
                     terminal.status(error.localizedDescription)
                     await stopRecording(save: false, lost: true, discardTail: obtained)
@@ -136,12 +182,15 @@ private final class MeetingController {
         }
     }
 
+    // Display the controls available between recordings.
     private func idle() {
         phase = .idle
+        audioOnly = false
         terminal.discardKeys()
-        terminal.status("待機中　Space 録音開始　Ctrl+C 終了")
+        terminal.status("待機中　Space 録音開始　R 音声だけ先に録音　Ctrl+C 終了")
     }
 
+    // Report availability of the selected models.
     private func modelsStatus() {
         if let reason = engine.availability(for: config.reply) {
             terminal.status(config.reply == .local ? "端末内での返答を休止します（" + reason + "）" :
@@ -150,6 +199,7 @@ private final class MeetingController {
         if let reason = engine.availability(for: config.summary) { terminal.status("要約を休止します（" + reason + "）") }
     }
 
+    // Keep the knowledge index up to date.
     private func maintainIndex() {
         guard let index, indexTask == nil, .now >= nextScan else { return }
         nextScan = .now.advanced(by: .seconds(5))
@@ -159,6 +209,7 @@ private final class MeetingController {
         }
     }
 
+    // Obtain a current snapshot for the session.
     private func verifiedSnapshot(_ index: KnowledgeIndex) async -> KnowledgeSnapshot? {
         let (ready, result) = AsyncStream<KnowledgeSnapshot?>.makeStream()
         let lookup = Task {
@@ -184,9 +235,9 @@ private final class MeetingController {
             var opening: LiveSegment?
             var openedDevice: (any RecordingInput)?
             do {
-                let locale = try await SpeechInput.locale(install: true)
+                let locale = audioOnly ? nil : try await SpeechInput.locale(install: true)
                 if let record { try await record.checkWritable() }
-                if record == nil {
+                if record == nil && !audioOnly {
                     if let index {
                         snapshot = await verifiedSnapshot(index)
                         if snapshot == nil { terminal.status("資料と索引を照合できなかったため、この会議では資料検索を休止します") }
@@ -202,14 +253,18 @@ private final class MeetingController {
                     if let segment { segment.turn?.setHistory(history, base: segment.base) }
                 }, notify: { [terminal] message in terminal.status(message) })
                 opening = live
-                try await live.open(locale: locale)
+                if let locale { try await live.open(locale: locale) }
                 openedDevice = input
                 try await input.start()
                 live.anchor = .now
                 let session = try record ?? storage.create()
-                let localReferences = snapshot != nil && config.reply != .local && engine.availability(for: .local) == nil
-                let turn = engine.availability(for: config.reply) == nil || localReferences
-                    ? Turn(engine: engine, choice: config.reply, snapshot: snapshot, terminal: terminal) : nil
+                var turn: Turn?
+                if !audioOnly {
+                    let localReferences = snapshot != nil && config.reply != .local && engine.availability(for: .local) == nil
+                    if engine.availability(for: config.reply) == nil || localReferences {
+                        turn = Turn(engine: engine, choice: config.reply, snapshot: snapshot, terminal: terminal)
+                    }
+                }
                 live.attach(record: session, turn: turn)
                 startedHere.insert(session.id)
                 record = session
@@ -218,7 +273,10 @@ private final class MeetingController {
                 number += 1
                 phase = .recording
                 terminal.discardKeys()
-                terminal.status("録音中　Space 一時停止　Enter 保存　Ctrl+C 中断")
+                if audioOnly && number == 1 {
+                    terminal.status("音声のみ。返答案は表示しません。次回起動時にこのMacで文字起こしと要約を試みます。")
+                }
+                terminal.status("録音中　Space 一時停止　M しおり　Enter 保存　Ctrl+C 中断")
             } catch {
                 _ = openedDevice?.stop()
                 opening?.cancel()
@@ -228,18 +286,32 @@ private final class MeetingController {
         }
     }
 
+    // Present the controls available while paused.
     private func paused() {
         phase = .paused
         terminal.discardKeys()
-        terminal.status("一時停止中　Space 再開　Enter 保存　Ctrl+C 中断")
+        terminal.status("一時停止中　Space 再開　M しおり　Enter 保存　Ctrl+C 中断")
     }
 
+    // Mark the current position in the recording.
+    private func addBookmark() async {
+        do {
+            if let frame = try await record?.bookmark() {
+                terminal.status("しおりを追加しました " + Utterance.time(at: frame))
+            }
+        } catch {
+            terminal.status("しおりを保存できません（" + error.localizedDescription + "）")
+            if phase == .recording { await stopRecording(save: false, lost: true, discardTail: true) }
+        }
+    }
+
+    // End capture and choose whether to save immediately.
     private func stopRecording(save shouldSave: Bool, lost: Bool = false, discardTail: Bool = false) async {
         guard let segment, let record else { return }
         phase = shouldSave ? .saving : .paused
         let tail = capture?.stop()
         segment.turn?.stop()
-        terminal.clear()
+        terminal.endRecording()
         do {
             if !discardTail, let tail {
                 try await record.noteCaptureGaps(tail.gaps, segment: segment.number, base: segment.base)
@@ -256,16 +328,22 @@ private final class MeetingController {
         if shouldSave { save() } else { paused() }
     }
 
+    // Start saving the current meeting.
     private func save() {
         guard let record else { return }
         phase = .saving
-        terminal.status("文字起こしを確定中")
+        terminal.status(audioOnly ? "音声を保存中" : "文字起こしを確定中")
         operation = Task { [self] in
             for task in closing { await task.value }
             closing.removeAll()
             do {
-                let result = try await finish(record, recovering: false)
-                FileHandle.standardOutput.write(Data((result.transcript.path + "\n" + result.summary.path + "\n").utf8))
+                if audioOnly {
+                    let audio = try await record.saveForLater()
+                    terminal.status("音声を保存しました " + audio.path)
+                } else {
+                    let result = try await finish(record, recovering: false)
+                    FileHandle.standardOutput.write(Data((result.transcript.path + "\n" + result.summary.path + "\n").utf8))
+                }
             } catch { terminal.status(error.localizedDescription) }
             capture = nil
             self.record = nil
@@ -276,6 +354,7 @@ private final class MeetingController {
         }
     }
 
+    // Complete or recover the meeting artifacts.
     private func finish(_ record: MeetingRecord, recovering: Bool) async throws -> SavedMeeting {
         let choice: ModelChoice = recovering ? .local : config.summary
         return try await record.finish(recognize: { audio, source in try await transcribeFile(audio, source: source) },
@@ -289,6 +368,7 @@ private final class MeetingController {
         })
     }
 
+    // Find unfinished meetings at startup.
     private func recoverIfNeeded() {
         guard recovery == nil, let next = recoveries.first else { return }
         recovery = Task {
@@ -305,6 +385,7 @@ private final class MeetingController {
         }
     }
 
+    // Handle an interruption of the active session.
     func interrupt() {
         operation?.cancel()
         indexTask?.cancel()

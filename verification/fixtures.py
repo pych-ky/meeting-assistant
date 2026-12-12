@@ -58,6 +58,7 @@ CASES = [
     ("zoom", "今日はこれで終わりにしましょう。ありがとうございました。", "終了に対する自然な返事", ""),
 ]
 
+# Synthesize a line of dialogue for one speaker.
 def synth(text, voice, scratch):
     aiff = scratch / "voice.aiff"
     wav = scratch / "voice.wav"
@@ -72,6 +73,7 @@ def synth(text, voice, scratch):
         raise ValueError("voice has no audible samples")
     return pcm[max(0, active[0] - 240):active[-1] + 240]
 
+# Prepare the audio and expected results for a replay.
 def make(out, short):
     out.mkdir(exist_ok=True, parents=True)
     knowledge = out / "knowledge"

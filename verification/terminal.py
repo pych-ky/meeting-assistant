@@ -33,6 +33,7 @@ def supervise(status, release, command):
 
 
 class Session:
+    # Prepare a pseudo-terminal and a controlled meeting process.
     def __init__(self, command, config, fixture, log, extra_env=None, terminal_output=False):
         self.terminal_output = terminal_output
         self.master, self.slave = pty.openpty()
@@ -41,6 +42,7 @@ class Session:
         self.streams = {"stdout": bytearray(), "stderr": bytearray()}
         self.log = log
 
+        # Connect the child to its controlling terminal.
         def attach_terminal():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
@@ -73,9 +75,11 @@ class Session:
         self.selector.register(self.supervisor.stdout, selectors.EVENT_READ, "stdout")
         self.selector.register(self.master if terminal_output else self.supervisor.stderr, selectors.EVENT_READ, "stderr")
 
+    # Expose the running terminal to a verification case.
     def __enter__(self):
         return self
 
+    # Close the session and release its descriptors.
     def __exit__(self, *_):
         if self.returncode is None:
             if not select.select([self.status], [], [], 0)[0]:
@@ -98,6 +102,7 @@ class Session:
         os.close(self.master)
         os.close(self.slave)
 
+    # Collect available terminal output within a timeout.
     def read(self, timeout):
         if self.terminal_output and self.returncode is not None and self.master in self.selector.get_map():
             # The parent retains the slave to check termios after the program exits.
@@ -112,6 +117,7 @@ class Session:
             else:
                 self.selector.unregister(key.fileobj)
 
+    # Wait for the expected number of display updates.
     def wait_for(self, message, count=1, timeout=80):
         deadline = time.monotonic() + timeout
         expected = message.encode()
@@ -121,18 +127,22 @@ class Session:
                 raise AssertionError(self.streams["stderr"].decode(errors="replace"))
             self.read(min(remaining, 0.25))
 
+    # Send simulated keystrokes.
     def keys(self, data):
         os.write(self.master, data)
 
+    # Read the supervised process status.
     def read_status(self, timeout):
         assert select.select([self.status], [], [], timeout)[0], "Child status timed out"
         return int(self.status.readline())
 
+    # Interrupt the running session.
     def interrupt(self):
         self.keys(b"\x03")
         self.exit(130)
         self.assert_restored()
 
+    # Check the terminal attributes after exit.
     def assert_restored(self):
         actual = termios.tcgetattr(self.slave)
         # Darwin sets PENDIN when ICANON is reinstated with TCSANOW.
@@ -140,21 +150,25 @@ class Session:
         assert actual == self.original, (self.original, actual)
         self.assert_file_flags()
 
+    # Check the file flags retained by the parent.
     def assert_file_flags(self):
         actual = fcntl.fcntl(self.slave, fcntl.F_GETFL)
         mask = ~DARWIN_FWASWRITTEN if self.terminal_output else -1
         assert actual & mask == self.original_file_flags & mask, (actual, self.original_file_flags)
 
+    # Wait for the expected process exit code.
     def exit(self, code):
         self.returncode = self.read_status(10)
         assert self.returncode == code
         while self.selector.get_map():
             self.read(1)
 
+    # Collect paths printed by the meeting command.
     def stdout_paths(self):
         return [Path(line) for line in self.streams["stdout"].decode().splitlines()]
 
 
+# Prepare isolated settings for one terminal scenario.
 def case_settings(evidence, name):
     directory = evidence / name
     directory.mkdir()
@@ -166,6 +180,7 @@ def case_settings(evidence, name):
     return config
 
 
+# Find the saved recording from the reported paths.
 def saved_meeting(paths):
     transcript, summary = paths
     assert transcript.is_absolute() and summary.is_absolute()
@@ -178,6 +193,7 @@ def saved_meeting(paths):
     return transcript.parent
 
 
+# Exercise the controls while the session is waiting.
 def run_waiting_terminal(command, evidence):
     for name, terminal_output in (("shared-tty", True), ("piped-stderr", False)):
         config = case_settings(evidence, name)
@@ -296,6 +312,7 @@ def run(command, evidence):
     print("PASS second process lock, real SIGKILL, same-ID recovery, next meeting, no repeated publication")
 
 
+# Exercise a session with one speech analyzer.
 def run_one_analyzer(command, evidence):
     fixture = evidence / "spoken"
     subprocess.run(

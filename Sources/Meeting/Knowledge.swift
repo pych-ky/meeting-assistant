@@ -13,6 +13,7 @@ struct KnowledgeInput: Codable, Sendable {
     var path: String
     var allowCloud: Bool
 
+    // Define a reference source and its sharing policy.
     init(kind: Kind, path: String, allowCloud: Bool = false) {
         self.kind = kind
         self.path = path
@@ -21,6 +22,7 @@ struct KnowledgeInput: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey { case kind, path, allowCloud }
 
+    // Default missing sharing permissions to local use.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         kind = try values.decode(Kind.self, forKey: .kind)
@@ -28,6 +30,7 @@ struct KnowledgeInput: Codable, Sendable {
         allowCloud = try values.decodeIfPresent(Bool.self, forKey: .allowCloud) ?? false
     }
 
+    // Check source paths and conflicting sharing settings.
     static func validate(_ inputs: [Self]) throws {
         var permissions: [String: Bool] = [:]
         for input in inputs {
@@ -46,6 +49,7 @@ struct KnowledgeInput: Codable, Sendable {
         }
     }
 
+    // Resolve the configured reference path.
     fileprivate func resolvedURL() throws -> URL {
         let expanded = NSString(string: path).expandingTildeInPath
         guard !expanded.isEmpty, expanded.hasPrefix("/"),
@@ -80,6 +84,7 @@ private let privatePathComponents: Set<String> = [
     "id_rsa", "id_ed25519",
 ]
 
+// Exclude private files and directories from the index.
 private func safeKnowledgePath(_ path: String) -> Bool {
     path.split(separator: "/").allSatisfy { component in
         let name = component.lowercased()
@@ -90,14 +95,17 @@ private func safeKnowledgePath(_ path: String) -> Bool {
     }
 }
 
+// Recognize supported text document extensions.
 private func textExtension(_ url: URL) -> Bool {
     ["md", "markdown", "txt"].contains(url.pathExtension.lowercased())
 }
 
+// Read the file kind before indexing.
 private func fileType(_ url: URL) -> FileAttributeType? {
     (try? FileManager.default.attributesOfItem(atPath: url.path)[.type]) as? FileAttributeType
 }
 
+// Fingerprint reference data for freshness checks.
 private func knowledgeDigest(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
@@ -113,6 +121,7 @@ private struct Inventory: Codable, Sendable {
         let inode: UInt64
         let size: Int64
 
+        // Record metadata for an eligible reference file.
         init?(url: URL, allowCloud: Bool) {
             var info = stat()
             guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
@@ -135,6 +144,7 @@ private struct Inventory: Codable, Sendable {
     let files: [File]
     let repositories: [Repository]
 
+    // Collect and order reference files and repositories.
     init(_ inputs: [KnowledgeInput]) throws {
         try KnowledgeInput.validate(inputs)
         var permissions: [String: Bool] = [:]
@@ -158,9 +168,9 @@ private struct Inventory: Codable, Sendable {
                         let values = try? child.resourceValues(forKeys: Set(keys))
                         if values?.isSymbolicLink == true {
                             children?.skipDescendants()
-                        } else if values?.isRegularFile == true && textExtension(child),
-                                  permissions[child.path] == nil {
-                            permissions[child.path] = false
+                        } else if values?.isRegularFile == true && textExtension(child) {
+                            let path = child.standardizedFileURL.path
+                            if permissions[path] == nil { permissions[path] = false }
                         }
                     }
                 } else if textExtension(url), fileType(url) == .typeRegular {
@@ -181,6 +191,7 @@ private struct Inventory: Codable, Sendable {
     var version: String { knowledgeDigest(knowledgeJSON(self)) }
 }
 
+// Encode index metadata with stable key ordering.
 private func knowledgeJSON<T: Encodable>(_ value: T) -> Data {
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
@@ -188,6 +199,7 @@ private func knowledgeJSON<T: Encodable>(_ value: T) -> Data {
 }
 
 private enum GitKnowledge {
+    // Capture output from a Git query in the selected repository.
     static func read(_ path: String, _ arguments: [String]) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
@@ -209,14 +221,17 @@ private enum GitKnowledge {
         }
     }
 
+    // Identify the revision at the repository tip.
     static func head(_ path: String) -> String? {
-        guard let root = read(path, ["rev-parse", "--show-toplevel"])?.trimmingCharacters(in: .newlines),
-              URL(fileURLWithPath: root).resolvingSymlinksInPath().path == path else {
+        guard let output = read(path, ["rev-parse", "--show-toplevel", "--verify", "HEAD"])?.trimmingCharacters(in: .newlines),
+              let split = output.lastIndex(of: "\n"),
+              URL(fileURLWithPath: String(output[..<split])).resolvingSymlinksInPath().path == path else {
             return nil
         }
-        return read(path, ["rev-parse", "--verify", "HEAD"])?.trimmingCharacters(in: .newlines)
+        return String(output[output.index(after: split)...])
     }
 
+    // Turn recent commits into searchable documents.
     static func documents(_ repository: Inventory.Repository) -> [KnowledgeDocument] {
         guard let log = read(repository.path, [
             "log", "--format=%x00%H%x00%s%n%b%x00", "--name-only", "-z",
@@ -246,15 +261,17 @@ private enum GitKnowledge {
         return documents
     }
 
+    // Read the commit diff for paths relevant to the question.
     static func diff(for document: KnowledgeDocument, question: String) -> String? {
         let terms = knowledgeTerms(question).filter { $0.count >= 2 }
-        let matching = document.paths.filter { path in terms.contains { normalize(path).contains($0) } }
+        let matching = terms.isEmpty ? [] : document.paths.filter { path in terms.contains(where: normalize(path).contains) }
         let paths = matching.isEmpty ? document.paths : matching
         guard !paths.isEmpty else { return nil }
         return read(document.path, ["--literal-pathspecs", "show", "--format=", "--no-ext-diff",
                                     "--no-textconv", "--no-color", "--no-renames", document.version, "--"] + paths)
     }
 
+    // Recognize full Git object identifiers.
     static func fullCommit(_ text: String) -> Bool {
         [40, 64].contains(text.count) && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
@@ -322,6 +339,7 @@ enum KnowledgeResult: Sendable {
     case needsEvidence([KnowledgeExcerpt], identified: Bool)
 }
 
+// Normalize text for case and character width comparisons.
 private func normalize(_ text: String) -> String {
     text.precomposedStringWithCompatibilityMapping.lowercased()
 }
@@ -332,16 +350,18 @@ private let stopWords: Set<String> = [
     "何", "なぜ", "どう", "理由", "変更", "聞く", "教え", "ください", "について",
 ]
 
+// Extract unique search terms from Japanese text.
 private func knowledgeTerms(_ text: String) -> [String] {
     let normalized = normalize(text)
     let tokenizer = NLTokenizer(unit: .word)
     tokenizer.setLanguage(.japanese)
     tokenizer.string = normalized
     var words: [String] = []
+    var seen: Set<String> = []
     tokenizer.enumerateTokens(in: normalized.startIndex..<normalized.endIndex) { range, _ in
         let word = String(normalized[range])
         if word.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) &&
-            !stopWords.contains(word) && !words.contains(word) {
+            !stopWords.contains(word) && seen.insert(word).inserted {
             words.append(word)
         }
         return true
@@ -349,6 +369,7 @@ private func knowledgeTerms(_ text: String) -> [String] {
     return words
 }
 
+// Extract the matching reference fragments.
 private func captures(_ pattern: String, in text: String) -> [String] {
     guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
     return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
@@ -356,6 +377,7 @@ private func captures(_ pattern: String, in text: String) -> [String] {
     }
 }
 
+// Collect repository-qualified pull request keys.
 private func prKeys(_ text: String) -> [String] {
     let text = normalize(text)
     let links = captures(#"/([a-z0-9_.-]+/[a-z0-9_.-]+/pull/[0-9]+)"#, in: text)
@@ -370,6 +392,7 @@ private func prKeys(_ text: String) -> [String] {
     return (links + names).filter { seen.insert($0).inserted }
 }
 
+// Find pull request numbers in a question or reference.
 private func prNumbers(_ text: String, includeBareNumber: Bool = true) -> [String] {
     let text = normalize(text)
     let digits = "[0-9〇零一二三四五六七八九十百千万]+"
@@ -379,6 +402,7 @@ private func prNumbers(_ text: String, includeBareNumber: Bool = true) -> [Strin
     return (prefixed + suffixed).compactMap(prNumber).filter { seen.insert($0).inserted }
 }
 
+// Normalize a pull request number for comparison.
 private func prNumber(_ digits: String) -> String? {
     if let number = Int(digits), number > 0 { return String(number) }
     let digitsMap = ["〇": 0, "零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
@@ -410,10 +434,12 @@ private func prNumber(_ digits: String) -> String? {
     return number > 0 ? String(number) : nil
 }
 
+// Collect commit references from text.
 private func commitReferences(_ text: String) -> [String] {
     captures(#"(?<![a-z0-9])([0-9a-f]{7,64})(?![a-z0-9])"#, in: normalize(text))
 }
 
+// Split a reference file into searchable sections.
 private func makeDocuments(_ file: Inventory.File) -> [KnowledgeDocument] {
     let url = URL(fileURLWithPath: file.path)
     guard let data = readKnowledgeFile(url),
@@ -436,6 +462,7 @@ private func makeDocuments(_ file: Inventory.File) -> [KnowledgeDocument] {
     var sections: [KnowledgeDocument] = []
     var title = ""
     var body: [String] = []
+    // Save the current section under its heading.
     func appendSection() {
         let content = body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else { return }
@@ -455,6 +482,7 @@ private func makeDocuments(_ file: Inventory.File) -> [KnowledgeDocument] {
     return sections
 }
 
+// Read eligible text for indexing.
 private func readKnowledgeFile(_ url: URL) -> Data? {
     guard url.resolvingSymlinksInPath().path == url.path, safeKnowledgePath(url.path) else { return nil }
     let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
@@ -469,6 +497,7 @@ private final class KnowledgeDatabase {
     private let connection: OpaquePointer
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+    // Open the SQLite index in the requested access mode.
     init(_ url: URL, readOnly: Bool) throws {
         var db: OpaquePointer?
         let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
@@ -479,12 +508,15 @@ private final class KnowledgeDatabase {
         connection = db
     }
 
+    // Close the index connection.
     deinit { sqlite3_close(connection) }
 
+    // Run a statement without consuming result rows.
     func execute(_ sql: String) throws {
         guard sqlite3_exec(connection, sql, nil, nil, nil) == SQLITE_OK else { throw sqliteError() }
     }
 
+    // Bind query values and pass rows to the reader.
     func query(_ sql: String, _ values: [String] = [], read: (OpaquePointer) -> Void = { _ in }) throws {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(connection, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
@@ -504,12 +536,14 @@ private final class KnowledgeDatabase {
         guard step == SQLITE_DONE else { throw sqliteError() }
     }
 
+    // Read the version stored with the index.
     func version() throws -> String? {
         var version: String?
         try query("SELECT version FROM state") { version = Self.text($0, 0) }
         return version
     }
 
+    // Index a document and its short search terms.
     func add(_ document: KnowledgeDocument) throws {
         let metadata = String(decoding: knowledgeJSON(document), as: UTF8.self)
         let normalized = normalize([document.title, document.body].joined(separator: "\n"))
@@ -529,6 +563,7 @@ private final class KnowledgeDatabase {
         }
     }
 
+    // Prepare the index tables for a reference version.
     func prepareIndex(version: String) throws {
         try execute("""
             CREATE TABLE state (version TEXT NOT NULL);
@@ -541,15 +576,18 @@ private final class KnowledgeDatabase {
         try query("INSERT INTO state VALUES (?)", [version])
     }
 
+    // Read optional text from a result column.
     static func text(_ statement: OpaquePointer, _ index: Int32) -> String? {
         sqlite3_column_text(statement, index).map { String(cString: $0) }
     }
 
+    // Describe the latest database failure.
     private func sqliteError() -> KnowledgeError {
         let message = String(cString: sqlite3_errmsg(connection))
         return .message("資料の索引を処理できません（\(message)）")
     }
 
+    // Decode matched rows into reference documents.
     func queryDocuments(_ sql: String, _ arguments: [String]) throws -> [KnowledgeDocument] {
         var result: [KnowledgeDocument] = []
         try query(sql, arguments) { statement in
@@ -569,6 +607,7 @@ actor KnowledgeIndex {
     private var current: KnowledgeSnapshot?
     private var refreshing = false
 
+    // Configure index sources, cache location and update checks.
     init(inputs: [KnowledgeInput], cacheDirectory: URL? = nil,
          currentInputs: (@Sendable () throws -> [KnowledgeInput])? = nil) {
         self.inputs = inputs
@@ -577,6 +616,7 @@ actor KnowledgeIndex {
         self.currentInputs = currentInputs
     }
 
+    // Update the index from the current reference inventory.
     func refresh() async throws {
         guard !refreshing else { return }
         refreshing = true
@@ -599,6 +639,7 @@ actor KnowledgeIndex {
         }
     }
 
+    // Return a usable view of the reference index.
     func snapshot() throws -> KnowledgeSnapshot {
         guard !refreshing, let current, try Inventory(currentInputs?() ?? inputs).version == current.version else {
             throw KnowledgeError.message("資料の索引を更新中です。この会議の資料検索は休止します")
@@ -613,6 +654,7 @@ struct KnowledgeSnapshot: Sendable {
     private let inputs: [KnowledgeInput]
     private let currentInputs: (@Sendable () throws -> [KnowledgeInput])?
 
+    // Build or reuse the database for an inventory.
     fileprivate static func build(inventory: Inventory, inputs: [KnowledgeInput], directory: URL,
                                   currentInputs: (@Sendable () throws -> [KnowledgeInput])?) throws -> Self {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -654,6 +696,7 @@ struct KnowledgeSnapshot: Sendable {
         return .init(version: version, databaseURL: target, inputs: inputs, currentInputs: currentInputs)
     }
 
+    // Recheck excerpt versions and sharing permissions.
     func current(_ excerpts: [KnowledgeExcerpt], forCloud: Bool) -> Bool {
         var seen: Set<String> = []
         let unique = excerpts.map(\.document).filter { seen.insert($0.path + "\0" + $0.version).inserted }
@@ -663,12 +706,14 @@ struct KnowledgeSnapshot: Sendable {
         }
     }
 
+    // Read the sources still enabled by the user.
     private func liveInputs() -> [KnowledgeInput]? {
         guard let live = try? (currentInputs?() ?? inputs),
               (try? KnowledgeInput.validate(live)) != nil else { return nil }
         return live
     }
 
+    // Match a document to an allowed reference source.
     private func isSelected(_ doc: KnowledgeDocument, among inputs: [KnowledgeInput], forCloud: Bool) -> Bool {
         if forCloud && (!doc.allowCloud || doc.head != nil) { return false }
         return inputs.contains { input in
@@ -686,6 +731,7 @@ struct KnowledgeSnapshot: Sendable {
         let text = normalize(question)
         if Self.conversational(text) { return .conversational }
         guard let live = liveInputs() else { return .needsEvidence([], identified: false) }
+        // Restrict search results to eligible documents.
         func eligible(_ doc: KnowledgeDocument) -> Bool {
             isSelected(doc, among: live, forCloud: false)
         }
@@ -701,6 +747,7 @@ struct KnowledgeSnapshot: Sendable {
         }?.text ?? ""
         var unresolvedFollowUp = false
         if explicitKeys.isEmpty, numbers.isEmpty, commits.isEmpty {
+            // Find documents explicitly named in an utterance.
             func namedDocuments(_ utterance: String) throws -> [KnowledgeDocument] {
                 let terms = knowledgeTerms(utterance)
                 return try database.queryDocuments("""
@@ -736,8 +783,8 @@ struct KnowledgeSnapshot: Sendable {
                     let documents = try namedDocuments(previous)
                     guard !documents.isEmpty else { continue }
                     let shared = terms.intersection(Self.factKeywords(previous))
-                    named = documents.filter { doc in
-                        shared.contains(where: { normalize(doc.body).contains($0) })
+                    if !shared.isEmpty {
+                        named = documents.filter { doc in shared.contains(where: normalize(doc.body).contains) }
                     }
                     unresolvedFollowUp = named.isEmpty
                     break
@@ -751,7 +798,7 @@ struct KnowledgeSnapshot: Sendable {
                 } : keys
                 guard resolved.count == 1, let key = resolved.first else { return .ambiguous }
                 let docs = named.filter { $0.pr.contains(key) }
-                return .needsEvidence(excerpts(orderedDocuments(docs, question: text), question: question), identified: true)
+                return .needsEvidence(excerpts(docs, question: question), identified: true)
             }
         }
         let change = ["変更", "再試行", "リトライ", "プルリク", "コミット", "差分", "の理由"]
@@ -764,9 +811,9 @@ struct KnowledgeSnapshot: Sendable {
         let requestedCommits = commits.isEmpty && keys.isEmpty && requestedNumbers.isEmpty ?
             commitReferences(earlier) : commits
         if let key = keys.last {
-            let docs = try orderedDocuments(database.queryDocuments(
+            let docs = try database.queryDocuments(
                 "SELECT metadata FROM documents JOIN refs ON document = documents.rowid WHERE ref = ?", [key]
-            ), question: text)
+            )
             return .needsEvidence(excerpts(docs.filter(eligible), question: question), identified: true)
         }
         if let number = requestedNumbers.last {
@@ -778,7 +825,7 @@ struct KnowledgeSnapshot: Sendable {
             let selected = Self.selectPR(availableKeys, from: valid, question: text, history: history, number: number)
             if availableKeys.count > 1 && selected == nil { return .ambiguous }
             let matches = valid.filter { doc in selected.map { doc.pr.contains($0) } ?? false }
-            return .needsEvidence(excerpts(orderedDocuments(matches, question: text), question: question), identified: selected != nil)
+            return .needsEvidence(excerpts(matches, question: question), identified: selected != nil)
         }
         if let commit = requestedCommits.last {
             let docs = try database.queryDocuments(
@@ -806,22 +853,23 @@ struct KnowledgeSnapshot: Sendable {
                 WHERE term IN (\(placeholders)) GROUP BY documents.rowid ORDER BY count(*) DESC LIMIT 24
                 """, short)
         }
+        let personal = Self.personalQuestion(text)
         let relevant = matches.filter { doc in
             guard eligible(doc), workQuestion || registeredTitle(doc.title, matches: text, terms: terms) else { return false }
-            if Self.personalQuestion(text) {
-                return doc.head == nil && ["プロフィール", "経歴", "自己紹介", "担当業務"].contains {
-                    (doc.title + doc.body).contains($0)
-                }
+            if personal {
+                return doc.head == nil && ["プロフィール", "経歴", "自己紹介", "担当業務"]
+                    .contains(where: (doc.title + doc.body).contains)
             }
             return true
         }
-        let selected = excerpts(orderedDocuments(relevant, question: text), question: question)
+        let selected = excerpts(relevant, question: question)
         if !selected.isEmpty || workQuestion || unresolvedFollowUp {
             return .needsEvidence(selected, identified: !selected.isEmpty)
         }
         return .conversational
     }
 
+    // Resolve a pull request using the question and recent turns.
     private static func selectPR(_ keys: Set<String>, from docs: [KnowledgeDocument],
                                  question: String, history: [ConversationLine], number: String) -> String? {
         if keys.count <= 1 { return keys.first }
@@ -839,6 +887,7 @@ struct KnowledgeSnapshot: Sendable {
         return nil
     }
 
+    // Check whether the question names a registered title.
     private func registeredTitle(_ title: String, matches question: String, terms: [String]) -> Bool {
         let title = normalize(title)
         guard !title.isEmpty, title.count <= 32 else { return false }
@@ -848,6 +897,7 @@ struct KnowledgeSnapshot: Sendable {
         return question.contains(title)
     }
 
+    // Identify questions that require supporting material.
     static func needsEvidence(_ text: String) -> Bool {
         if conversational(normalize(text)) { return false }
         return ["コミット", "変更", "再試行", "社内", "仕様", "実装", "リポジトリ", "何を担当",
@@ -855,6 +905,7 @@ struct KnowledgeSnapshot: Sendable {
             !prNumbers(text, includeBareNumber: false).isEmpty || !commitReferences(text).isEmpty
     }
 
+    // Recognize questions about the speaker or their work.
     static func personalQuestion(_ text: String) -> Bool {
         !isIntroduction(text) && ["自己紹介", "経歴", "プロフィール", "何を担当", "どんな仕事"]
             .contains(where: text.contains)
@@ -876,10 +927,12 @@ struct KnowledgeSnapshot: Sendable {
             status.contains(where: text.contains)
     }
 
+    // Detect a request for a person's identity.
     static func asksWho(_ text: String) -> Bool {
         ["誰が", "だれが", "どなたが", "誰ですか", "どなたですか"].contains(where: text.contains)
     }
 
+    // Extract the time and action from a deadline question.
     static func deadlineCapabilityQuestion(_ text: String) -> (time: String, action: Set<String>)? {
         let text = normalize(text).replacingOccurrences(of: "本日", with: "今日")
         guard let limit = text.firstMatch(of: /(((?:今日|明日|明後日|今夜|当日|今週|来週|今月)(?:中|まで))|[月火水木金土日]曜日?まで|[0-9〇零一二三四五六七八九十]+(?:時間|時|分|日)(?:まで|以内)|期限まで)/),
@@ -892,6 +945,7 @@ struct KnowledgeSnapshot: Sendable {
         return (String(limit.output.0), action)
     }
 
+    // Select terms for comparing factual statements.
     static func factKeywords(_ text: String) -> Set<String> {
         let generic: Set<String> = [
             "誰", "だれ", "どなた", "いつ", "何時", "何日", "何曜", "どこ", "何人", "何名",
@@ -912,6 +966,7 @@ struct KnowledgeSnapshot: Sendable {
         return values
     }
 
+    // Identify terms that carry the substance of a claim.
     static func claimKeywords(_ text: String) -> Set<String> {
         let grammar: Set<String> = [
             "だ", "でし", "まし", "ません", "た", "っ", "れ", "し", "い", "いる", "ある", "あり",
@@ -925,6 +980,7 @@ struct KnowledgeSnapshot: Sendable {
         })
     }
 
+    // Recognize conversational turns that need no lookup.
     private static func conversational(_ text: String) -> Bool {
         let greetings = ["おはようございます", "お疲れさまです", "お疲れ様です", "こんにちは", "こんばんは",
                          "ありがとうございます", "よろしくお願いします", "そうですね", "それでですね"]
@@ -932,12 +988,14 @@ struct KnowledgeSnapshot: Sendable {
             isIntroduction(text) || (text.contains("自己紹介") && isOffer(text))
     }
 
+    // Recognize offers and requests for permission.
     static func isOffer(_ text: String) -> Bool {
         let end = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         return ["ましょうか", "てもいいですか", "ていいですか", "でもいいですか", "てよろしいですか"]
             .contains(where: end.hasSuffix)
     }
 
+    // Recognize a speaker introducing their work.
     static func isIntroduction(_ text: String) -> Bool {
         !introductionTerms(text).isEmpty
     }
@@ -962,11 +1020,13 @@ struct KnowledgeSnapshot: Sendable {
         }
     }
 
-    private func orderedDocuments(_ docs: [KnowledgeDocument], question: String) -> [KnowledgeDocument] {
-        let terms = knowledgeTerms(question)
+    // Rank candidate documents by search term matches.
+    private func orderedDocuments(_ docs: [KnowledgeDocument], terms: [String]) -> [KnowledgeDocument] {
+        guard docs.count > 1 else { return docs }
+        // Weight exact term matches above partial matches.
         func score(_ doc: KnowledgeDocument) -> Int {
             let content = normalize(doc.title + "\n" + doc.body)
-            let exact = knowledgeTerms(content)
+            let exact = Set(knowledgeTerms(content))
             return terms.reduce(0) { sum, term in
                 sum + (exact.contains(term) ? 4 : (term.count >= 3 && content.contains(term) ? 1 : 0))
             }
@@ -977,14 +1037,14 @@ struct KnowledgeSnapshot: Sendable {
         }.map(\.doc)
     }
 
+    // Select supporting passages from ranked documents.
     private func excerpts(_ docs: [KnowledgeDocument], question: String,
                           includeDiff: Bool = false) -> [KnowledgeExcerpt] {
         let terms = knowledgeTerms(question)
         var seen: Set<String> = []
+        let unique = docs.filter { seen.insert([$0.path, $0.title, $0.body].joined(separator: "\0")).inserted }
         var result: [KnowledgeExcerpt] = []
-        for doc in docs {
-            let key = [doc.path, doc.title, doc.body].joined(separator: "\0")
-            guard seen.insert(key).inserted, doc.current else { continue }
+        for doc in orderedDocuments(unique, terms: terms) where doc.current {
             var text = bestExcerpt(doc.body, terms: terms)
             if includeDiff, let diff = GitKnowledge.diff(for: doc, question: question) {
                 let changedLines = diff.split(whereSeparator: \.isNewline).filter { line in
@@ -1000,6 +1060,7 @@ struct KnowledgeSnapshot: Sendable {
         return result
     }
 
+    // Locate the most relevant passage in a document.
     private func bestExcerpt(_ text: String, terms: [String]) -> String {
         let lines = text.split(whereSeparator: \.isNewline).map(String.init).filter { line in
             line.trimmingCharacters(in: .whitespaces).range(

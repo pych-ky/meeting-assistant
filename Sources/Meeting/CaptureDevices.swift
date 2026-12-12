@@ -1,3 +1,4 @@
+// Manage the Core Audio sources for Zoom and the microphone.
 import AppKit
 import AVFoundation
 import CoreAudio
@@ -16,20 +17,24 @@ enum CaptureFailure: LocalizedError {
     }
 }
 
+// Read the host clock used by the audio callbacks.
 func captureHostTime() -> UInt64 {
     AudioGetCurrentHostTime()
 }
 
+// Convert host clock ticks to seconds.
 func captureSeconds(_ ticks: UInt64) -> Double {
     Double(AudioConvertHostTimeToNanos(ticks)) / 1_000_000_000
 }
 
+// Report a Core Audio failure with its operation.
 private func checkAudio(_ status: OSStatus, _ operation: String) throws {
     guard status == noErr else { throw CaptureFailure.audio(operation, status) }
 }
 
 private let audioSystem = AudioObjectID(kAudioObjectSystemObject)
 
+// Read a typed property from a Core Audio object.
 private func audioProperty<T>(
     _ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ initial: T
 ) throws -> T {
@@ -45,6 +50,7 @@ private func audioProperty<T>(
     return value
 }
 
+// Enumerate audio objects for a property.
 private func audioObjectList(
     _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
@@ -74,12 +80,13 @@ private struct ZoomAudioProcesses {
     let helperPaths: [String: String]
     let pid: pid_t
 
+    // Locate the processes that provide Zoom audio.
     init() throws {
         guard
             let application = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first,
             let bundle = application.bundleURL
         else {
-            throw CaptureFailure.reason("Zoom Workplaceを開いてからSpaceを押してください。")
+            throw CaptureFailure.reason("Zoom Workplaceを開いてから録音をやり直してください。")
         }
         let rootPath = bundle.resolvingSymlinksInPath().standardizedFileURL.path
         bundlePath = rootPath
@@ -93,6 +100,7 @@ private struct ZoomAudioProcesses {
         }
     }
 
+    // Resolve Zoom processes to their current audio routes.
     func routes() throws -> [ZoomAudioRoute] {
         let objects = try audioObjectList(audioSystem, kAudioHardwarePropertyProcessObjectList)
         return objects.compactMap { object in
@@ -129,6 +137,7 @@ final class ZoomAudioDevice {
     private var ioProc: AudioDeviceIOProcID?
     private var running = false
 
+    // Connect the Zoom output tap to the capture ring.
     init(_ ring: CaptureRing) throws {
         zoom = try ZoomAudioProcesses()
         let routes = try zoom.routes()
@@ -180,8 +189,10 @@ final class ZoomAudioDevice {
         }
     }
 
+    // Release the Zoom tap and its device resources.
     deinit { stop() }
 
+    // Detect changes to the captured Zoom output route.
     func checkRoute() throws {
         guard zoom.isRunning else { throw CaptureFailure.reason("Zoom Workplaceが終了しました。") }
         let output = try audioProperty(audioSystem, kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0))
@@ -199,6 +210,7 @@ final class ZoomAudioDevice {
         outputs = outputDevices
     }
 
+    // End the Zoom tap session.
     func stop() {
         if running {
             AudioDeviceStop(aggregate, ioProc)
@@ -224,6 +236,7 @@ final class MicrophoneAudioDevice {
     private let defaultInput: AudioObjectID
     private var installed = false
 
+    // Request microphone access before starting capture.
     static func authorize() async throws {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: return
@@ -234,6 +247,7 @@ final class MicrophoneAudioDevice {
         throw CaptureFailure.reason("システム設定の「プライバシーとセキュリティ」→「マイク」で、このコマンドを起動したアプリに許可してください。")
     }
 
+    // Route microphone input to its capture ring.
     init(_ ring: CaptureRing) throws {
         defaultInput = try audioProperty(audioSystem, kAudioHardwarePropertyDefaultInputDevice, AudioObjectID(0))
         guard defaultInput != kAudioObjectUnknown else {
@@ -259,8 +273,10 @@ final class MicrophoneAudioDevice {
         }
     }
 
+    // Release the microphone capture resources.
     deinit { stop() }
 
+    // Detect changes to the input device.
     func checkRoute() throws {
         let input = try audioProperty(audioSystem, kAudioHardwarePropertyDefaultInputDevice, AudioObjectID(0))
         guard engine.isRunning, input == defaultInput else {
@@ -268,6 +284,7 @@ final class MicrophoneAudioDevice {
         }
     }
 
+    // End microphone capture.
     func stop() {
         if installed {
             engine.stop()

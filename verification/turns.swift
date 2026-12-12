@@ -4,6 +4,7 @@ import Foundation
 
 private struct TurnFailure: Error, CustomStringConvertible {
     let description: String
+    // Preserve the description of a failed turn check.
     init(_ description: String) { self.description = description }
 }
 
@@ -78,6 +79,7 @@ private final class TurnScenario {
         }
     }
 
+    // Deliver a controlled turn event.
     func emit(_ milliseconds: Int, microphone: Bool = false, zoom: Bool = false, echoOnly: Bool = false) async throws {
         for _ in 0..<(milliseconds / 20) {
             let block = CaptureFrame(
@@ -91,6 +93,7 @@ private final class TurnScenario {
         }
     }
 
+    // Simulate recognition for a test turn.
     func recognize(_ text: String?, start: Int64 = 0, end: Int64? = nil, through: Int64 = 0) {
         let piece = text.map { SpeechPiece(start: start, end: end ?? position, text: $0) }
         let final = revision.ingest(piece, through: through)
@@ -99,6 +102,7 @@ private final class TurnScenario {
         turn.tick()
     }
 
+    // Compare recorded display updates with the expected replies.
     func checkDisplays(_ expected: [String]) throws {
         let actual = Array(Self.displays(displayLog).dropFirst(initialDisplays))
         guard actual == expected else {
@@ -106,6 +110,7 @@ private final class TurnScenario {
         }
     }
 
+    // Read the display events from the fixture log.
     private static func displays(_ url: URL) -> [String] {
         guard let data = try? String(contentsOf: url, encoding: .utf8) else { return [] }
         return data.split(separator: "\n").compactMap { line in
@@ -433,6 +438,7 @@ struct TurnVerification {
         print("PASS speech restart during a request; only the new reply displayed")
     }
 
+    // Check turn handling when the speakers overlap.
     @MainActor
     private static func overlappingVoices(terminal: Terminal, log: URL) async throws {
         let caseRun = TurnScenario(terminal: terminal, displayLog: log)
@@ -452,6 +458,7 @@ struct TurnVerification {
         print("PASS microphone overlap suppressed a reply; echo alone allowed the following reply")
     }
 
+    // Check promotion of a partial recognition result.
     @MainActor
     private static func promotedPartial(terminal: Terminal, log: URL) async throws {
         let caseRun = TurnScenario(terminal: terminal, displayLog: log)
@@ -473,6 +480,7 @@ struct TurnVerification {
         print("PASS watermark promoted one partial without a final-text event or duplicate")
     }
 
+    // Check that finalization waits for the end of the audio.
     @MainActor
     private static func finalizationWaitsForTrailingAudio(terminal: Terminal, log: URL) async throws {
         let caseRun = TurnScenario(terminal: terminal, displayLog: log)
@@ -495,6 +503,7 @@ struct TurnVerification {
         print("PASS natural finalization window before one forced request")
     }
 
+    // Check the coverage required to finalize a turn early.
     @MainActor
     private static func earlyFinalizationRequiresCompleteCoverage(terminal: Terminal, log: URL) async throws {
         let caseRun = TurnScenario(terminal: terminal, displayLog: log)
@@ -521,6 +530,7 @@ struct TurnVerification {
         print("PASS early finalization waits for complete stable text through the voice tail")
     }
 
+    // Check that a prior session cannot finalize a restarted turn.
     @MainActor
     private static func oldFinalizationAfterRestart(terminal: Terminal, log: URL) async throws {
         let caseRun = TurnScenario(terminal: terminal, displayLog: log)
@@ -617,6 +627,7 @@ struct TurnVerification {
         print("PASS a question changing into a statement discarded the old reply")
     }
 
+    // Exercise reply waiting and deadline handling.
     @MainActor
     private static func modelWaitAndDeadline(terminal: Terminal, log: URL) async throws {
         do {

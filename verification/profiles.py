@@ -33,18 +33,22 @@ FILLER = "それでですね。"
 QUESTION = "通知係のプルリクエスト四十二番で、再試行を一回にしたのはなぜですか。"
 
 
+# Write a fixture as JSON.
 def json_file(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+# Read the event records for a profile run.
 def records(path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+# Normalize text before comparing recognition results.
 def normalized(text):
     return "".join(char for char in text if char.isalnum())
 
 
+# Create a controlled recording and settings for the profile checks.
 def make_fixture(root):
     input_dir = root / "audio"
     input_dir.mkdir()
@@ -76,9 +80,11 @@ def make_fixture(root):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # Suppress routine request logging.
     def log_message(self, *_):
         pass
 
+    # Return the simulated response for a model profile.
     def do_POST(self):
         received = time.monotonic_ns()
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -122,6 +128,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+# Compare recorded activity and output with the selected profile.
 def verify_profile(events, counts, transcript, timing, origin, save_at, output_dir):
     assert (counts["reply"] > 0) == output_dir.name.startswith("cloud-"), counts
     assert counts["summary"] == int(output_dir.name.endswith("-cloud")), counts
@@ -167,6 +174,7 @@ def verify_profile(events, counts, transcript, timing, origin, save_at, output_d
             "beforeQuestionEnd": preliminary, "fillerOnly": filler_requests}
 
 
+# Replay one combination of reply and summary settings.
 def run_profile(command, input_dir, timing, root, name, reply, summary, server):
     output = root / name
     output.mkdir()
@@ -235,6 +243,7 @@ def run_profile(command, input_dir, timing, root, name, reply, summary, server):
     return result
 
 
+# Exercise the configured model profiles.
 def run(command, root):
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     (root / "allowlisted-filename.md").write_text(

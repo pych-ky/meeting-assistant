@@ -6,14 +6,17 @@ import json
 from pathlib import Path
 
 
+# Read recorded timing events.
 def read_trace(path):
     return sorted((json.loads(line) for line in path.read_text().splitlines()), key=lambda event: event["ns"])
 
 
+# Convert a timestamp to milliseconds from a reference point.
 def milliseconds(ns, origin):
     return round((ns - origin) / 1_000_000, 3)
 
 
+# Pair operation boundaries into timing intervals.
 def spans(events, origin):
     pending = {}
     completed = []
@@ -35,6 +38,7 @@ def spans(events, origin):
     return sorted(completed, key=lambda entry: entry["startMs"])
 
 
+# Measure turn events relative to the end of speech.
 def turn_timeline(events, speech_end_ns):
     stages = spans(events, speech_end_ns)
     points = []
@@ -75,6 +79,7 @@ def turn_timeline(events, speech_end_ns):
     }
 
 
+# Save the timing breakdown for the replay.
 def write_timeline(fixture, out):
     reference = json.loads((fixture / "expected.json").read_text())
     origin = int((out / "origin").read_text())
