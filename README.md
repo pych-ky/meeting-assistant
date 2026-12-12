@@ -1,11 +1,15 @@
-# Zoom会話サポートCLI
+# Zoom Meeting Assistant
 
-Zoomの相手側と自分のマイクを別々に録音し、相手の発言に合わせて読み上げ用の返答案をターミナルに表示します。
-日本語の文字起こしにはApple Speech、返答と要約には既定でApple Intelligenceを使います。
+This macOS command-line tool records other participants' audio from Zoom and
+your microphone on separate channels. As others speak, it displays suggested
+replies in Japanese in your terminal for you to read aloud. It uses Apple Speech
+to transcribe Japanese and, by default, Apple Intelligence to draft replies
+and summarize meetings.
 
-## 起動
+## Getting started
 
-AppleシリコンのMac、macOS 26以降、macOS 26以降のSDKを含むSwift 6.2以降、Mac版Zoom Workplaceを使います。
+You'll need a Mac with Apple silicon running macOS 26 or later, Swift 6.2 or
+later with the macOS 26 SDK or newer, and Zoom Workplace for Mac.
 
 ```sh
 ./scripts/build.sh
@@ -13,21 +17,38 @@ AppleシリコンのMac、macOS 26以降、macOS 26以降のSDKを含むSwift 6.
 ./meeting
 ```
 
-Zoomの会議にコンピュータオーディオで参加し、ターミナルでSpaceを押します。初回はマイクとシステムオーディオの録音を許可してください。日本語の音声モデルが未導入の場合は、Spaceで録音を開始するときにダウンロードします。Zoomの入力を開始できないときは、Zoomの「設定」→「オーディオ」でスピーカーテストの音を鳴らしながら録音をやり直します。
+Join a Zoom meeting using computer audio, then press **Space** in the terminal.
+The first time you record, allow access to your microphone and system audio.
+If the Japanese speech model isn't installed, the tool downloads it when you
+press **Space** to start recording. If the tool can't capture Zoom audio, open
+**Settings → Audio** in Zoom, start the speaker test, and try recording again
+while the test sound plays.
 
-- Spaceで録音を開始します。録音中に押すと一時停止し、もう一度押すと再開します。Zoomをミュートしても自分のマイクの録音は続きます。
-- Enterで会議を保存し、次の会議の開始を待ちます。準備中と保存中はSpaceとEnterを読み捨てます。
-- Ctrl+Cでコマンドを終了します。録音や保存の途中で中断した場合は、次回、同じ記録先で起動すると確定済みの音声から復旧します。復旧には端末内のモデルを使います。
+- **Space** starts, pauses, or resumes recording. Muting yourself in Zoom
+  does **not** stop the tool from recording your microphone.
+- **Enter** saves the meeting and leaves the tool ready for the next one.
+  The tool ignores **Space** and **Enter** while preparing or saving a recording.
+- **Ctrl+C** exits the tool. If you interrupt recording or saving, the next
+  time you start the tool with the same recording directory, it uses the
+  on-device model to recover the meeting from the audio already saved.
 
-返答案と出典は標準エラー出力に表示します。Enterで文字起こしと要約の両方を保存できたときだけ、この順で絶対パスを標準出力に書きます。文字起こしの先頭にある「元の音声」からステレオ音声を開けます。左が自分、右がZoomです。
+The tool writes suggested replies and their sources to standard error. When
+you press **Enter**, it writes two absolute paths to standard output, one per
+line, only if it saves both files successfully. The transcript path comes
+first, followed by the summary path. Use the **元の音声** (original audio)
+link at the top of the transcript to open the stereo recording. Your microphone
+is on the left channel and Zoom is on the right.
 
-待機中にRを押して音声だけ先に録音した場合は、Enterで保存した音声のパスを標準エラー出力に表示します。次に同じ記録先で起動すると、このMacで文字起こしと要約を試みます。
+To record audio now and transcribe it later, press **R** while the tool is
+idle. Press **Enter** to save the audio and print its path to standard error.
+The next time you start the tool with the same recording directory, it tries
+to transcribe and summarize the recording on your Mac.
 
-## 資料と外部モデル
+## Reference material and external models
 
-設定ファイルの既定の場所は `~/.config/meeting/config.json` です。
-設定なしで起動すると、資料は検索せず、録音と文字起こしを `~/Meetings/records`、
-要約を `~/Meetings/summaries` に保存します。
+The default configuration file is `~/.config/meeting/config.json`. Without
+a configuration file, the tool skips reference searches and saves recordings
+and transcripts in `~/Meetings/records` and summaries in `~/Meetings/summaries`.
 
 ```json
 {
@@ -46,17 +67,25 @@ Zoomの会議にコンピュータオーディオで参加し、ターミナル�
 }
 ```
 
-`text` にはUTF-8のMarkdown・テキストファイルか、そのフォルダを指定します。
-PRの説明にはPRのURLか `owner/repo#42` のようにリポジトリ名と番号を書きます。
-`git` にはローカルリポジトリのルートを指定します。検索する範囲はHEADからたどれる履歴です。
+For `text`, specify a UTF-8 Markdown or plain text file, or a directory of
+such files. When describing a pull request, include its URL or a reference
+such as `owner/repo#42`. For `git`, specify the root of a local repository.
+The tool searches the commit history reachable from `HEAD`.
 
 ```sh
 ./meeting --reply-model cloud-fast --summary-model local
 ```
 
-外部モデルを選ぶと、その用途でOpenAIのResponses APIを使います。
-利用するモデルIDを設定し、起動元の環境で `OPENAI_API_KEY` を用意してください。
+You can choose an external model for replies, summaries, or both. The tool
+uses the OpenAI Responses API for each task you assign to an external model.
+Set the model ID in your configuration and make `OPENAI_API_KEY` available
+in the environment where you start the tool.
 
-- 返答では今回の相手の発言と直近6発言までを送ります。資料から直接送れるのは、単独ファイルに `allowCloud: true` を指定した抜粋だけです。送信できない抜粋が必要なときは端末内モデルで返答を作ります。
-- 要約では、実際に話した内容を会話全体の文字起こしから送ります。会話で読み上げた資料の内容も発言として扱います。
-- 音声はMacに保存します。会話を外部に送れない場合は返答と要約の両方に `local` を選んでください。
+- **Replies.** The tool sends the other participant's current utterance and
+  up to six preceding utterances. It can send excerpts directly from reference
+  material only if you set `allowCloud: true` on an individual file. If a
+  reply needs an excerpt that can't be sent, the tool drafts it on your Mac.
+- **Summaries.** The tool sends the spoken content of the entire meeting
+  transcript. This includes anything you read aloud from reference material.
+- **Audio.** Recordings stay on your Mac. If the conversation must stay on
+  your Mac too, choose `local` for both replies and summaries.
