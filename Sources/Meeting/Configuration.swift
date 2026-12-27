@@ -41,6 +41,7 @@ struct Configuration: Sendable {
     M      録音中・一時停止中にしおりを追加
     Enter  保存して次の会議を待つ
     Ctrl+C 中断（次回起動時に復旧）
+    --reply-model には openai/gpt-6.2-sol のような OpenRouter のモデルIDも指定できます。
     既定の設定ファイルは ~/.config/meeting/config.json です。
     """
 
@@ -97,7 +98,7 @@ struct Configuration: Sendable {
         }
         replyName = options["--reply-model"] ?? config.replyModel ?? "local"
         summaryName = options["--summary-model"] ?? config.summaryModel ?? "local"
-        reply = try choice(replyName)
+        reply = profiles[replyName] == nil && replyName.contains("/") ? .hosted(.init(id: replyName)) : try choice(replyName)
         summary = try choice(summaryName)
     }
 }

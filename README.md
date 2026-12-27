@@ -1,8 +1,9 @@
 # Zoom Meeting Assistant
 
-This macOS command-line tool records other participants' audio from Zoom and
-your microphone on separate channels. As others speak, it displays suggested
-replies in Japanese in your terminal for you to read aloud. It uses Apple Speech
+This macOS tool records other participants' audio from Zoom and your
+microphone on separate channels. As others speak, it displays suggested
+replies in Japanese for you to read aloud, either in your terminal or beside
+a floating icon that you can place anywhere on screen. It uses Apple Speech
 to transcribe Japanese and, by default, Apple Intelligence to draft replies
 and summarize meetings.
 
@@ -13,9 +14,19 @@ later with the macOS 26 SDK or newer, and Zoom Workplace for Mac.
 
 ```sh
 ./scripts/build.sh
-./meeting --help
-./meeting
 ```
+
+The build script also installs the floating icon as `/Applications/Meeting.app`.
+The first build creates a signing certificate in your login keychain so that
+macOS keeps the app's permissions after you rebuild. If macOS asks whether
+`codesign` can use the key, choose **Always Allow**.
+
+To use the tool in the terminal, start it with `./meeting`. For its options, run
+`./meeting --help`.
+
+To use the icon instead, open Meeting from your Applications folder. Click the
+icon to start, pause, or resume recording, and right-click it for everything
+else. The two can't run at the same time with the same recording directory.
 
 Join a Zoom meeting using computer audio, then press **Space** in the terminal.
 The first time you record, allow access to your microphone and system audio.
@@ -77,15 +88,27 @@ The tool searches the commit history reachable from `HEAD`.
 ```
 
 You can choose an external model for replies, summaries, or both. The tool
-uses the OpenAI Responses API for each task you assign to an external model.
-Set the model ID in your configuration and make `OPENAI_API_KEY` available
-in the environment where you start the tool.
+uses the OpenAI Responses API for each task you assign to a profile. Set the
+model ID in your configuration and make `OPENAI_API_KEY` available in the
+environment where you start the tool.
+
+For replies, you can also use the text models that OpenRouter lists. Pick one
+under **返答案のモデル** (reply model) in the icon's menu, or set `--reply-model` or
+`replyModel` to its OpenRouter ID, such as `openai/gpt-6.2-sol`. The same menu
+stores your API keys in your login keychain, chooses whether OpenAI's models go
+directly to OpenAI or through OpenRouter, and shows what this month's replies
+would cost at OpenRouter's prices. Profiles always go directly to OpenAI and
+aren't included in that cost.
 
 - **Replies.** The tool sends the other participant's current utterance and
   up to six preceding utterances. It can send excerpts directly from reference
   material only if you set `allowCloud: true` on an individual file. If a
   reply needs an excerpt that can't be sent, the tool drafts it on your Mac.
+  With a model from OpenRouter's list, even when it goes directly to OpenAI, it
+  instead sends up to 12 preceding utterances and the full text of the files you
+  allow, up to 30,000 characters in total.
 - **Summaries.** The tool sends the spoken content of the entire meeting
   transcript. This includes anything you read aloud from reference material.
 - **Audio.** Recordings stay on your Mac. If the conversation must stay on
-  your Mac too, choose `local` for both replies and summaries.
+  your Mac too, choose `local` for both replies and summaries. In the icon's
+  menu, `local` appears as **このMacのAI**, and your choice there takes priority.

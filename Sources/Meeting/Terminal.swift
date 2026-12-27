@@ -2,12 +2,13 @@
 import Foundation
 import Darwin
 
-@MainActor final class Terminal {
+@MainActor final class Terminal: MeetingDisplay {
     private var original = termios()
     private let interactive = isatty(STDERR_FILENO) != 0 && ProcessInfo.processInfo.environment["TERM"] != "dumb"
     private var activityLine = ""
     private var lastActivity: Activity?
     private var reply: [String] = []
+    private var answered = ""
     private var restored = false
     private enum Escape { case prefix, sequence }
     private var escape: Escape?
@@ -46,7 +47,8 @@ import Darwin
         restored = true
     }
 
-    enum Key { case space, enter, recordAudio, bookmark }
+    // Only the floating icon sends discard.
+    enum Key { case space, enter, recordAudio, bookmark, discard }
 
     // Decode pending input into meeting controls.
     func readKeys() -> [Key] {
@@ -134,6 +136,14 @@ import Darwin
         reply = []
     }
 
+    // Print the controls available in the new state.
+    func guide(_ phase: MeetingPhase, _ text: String) { status(text) }
+
+    // Write the saved file paths to stdout.
+    func saved(_ meeting: SavedMeeting) {
+        FileHandle.standardOutput.write(Data((meeting.transcript.path + "\n" + meeting.summary.path + "\n").utf8))
+    }
+
     // Print a status message and redraw the live display below it.
     func status(_ s: String) {
         write(erase + Self.safe(s) + "\n" + display)
@@ -164,8 +174,10 @@ import Darwin
         return lines.joined(separator: "\r\n") + home
     }
 
+    var keepsReplies: Bool { false }
+
     // Present a proposed reply with its citations.
-    func suggestion(_ text: String, citations: [String]) {
+    func suggestion(_ text: String, citations: [String], to question: String, revising: Bool) {
         let source = citations.isEmpty ? "" : "出典 " + citations.map(Self.safe).joined(separator: "、")
         guard interactive else {
             write(Self.safe(text) + (source.isEmpty ? "" : "　" + source) + "\n")
@@ -173,7 +185,16 @@ import Darwin
         }
         let prefix = erase
         reply = ["返答案　" + Self.safe(text)]
+        answered = question
         if !source.isEmpty { reply.append(source) }
+        write(prefix + display)
+    }
+
+    // Add the reason for a reply that is still displayed.
+    func explain(_ text: String, to question: String, reason: String) {
+        guard interactive, reply == ["返答案　" + Self.safe(text)], answered == question else { return }
+        let prefix = erase
+        reply.append("理由 " + Self.safe(reason))
         write(prefix + display)
     }
 }

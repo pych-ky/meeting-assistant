@@ -23,7 +23,7 @@ esac
 out=$(mktemp -d "${TMPDIR:-/tmp}/meeting-models.XXXXXXXX")
 printf '%s\n' "$out"
 swiftc -O -target arm64-apple-macos26.0 -swift-version 6 -DMEETING_TESTING \
-    Sources/Meeting/Knowledge.swift Sources/Meeting/Models.swift Sources/Meeting/TimingTrace.swift \
+    Sources/Meeting/Knowledge.swift Sources/Meeting/Models.swift Sources/Meeting/HostedModels.swift Sources/Meeting/ReplyCosts.swift Sources/Meeting/TimingTrace.swift \
     verification/ModelChecks.swift \
     -o "$out/model-check"
 if [ "$mode" = mock ]; then

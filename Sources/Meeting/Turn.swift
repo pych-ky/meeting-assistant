@@ -5,9 +5,9 @@ import Foundation
 @MainActor
 final class Turn {
     private let engine: ModelEngine
-    private let choice: ModelChoice
+    var choice: ModelChoice
     private let snapshot: KnowledgeSnapshot?
-    private let terminal: Terminal
+    private let terminal: any MeetingDisplay
     private var startFrame: Int64?
     private var voiceStart: Int64 = -1
     private var lastVoice: Int64 = -1
@@ -35,6 +35,10 @@ final class Turn {
                                        "なるほど", "そうですね", "言い直します", "訂正します"]
     private static let corrections = ["違う", "違います", "あ、違う", "あ、違います", "あ違う", "あ違います"]
     private static let questionEndings = ["ですか", "ますか", "ましたか", "ませんか", "でしたか", "でしょうか"]
+    // Endings that recognition can add to words that already ask for a reply.
+    private static let politeEndings = ["くださいますか", "くださいませんか", "もらえますか", "もらえませんか", "もらってもいいですか",
+                                        "いただけますか", "いただけませんか", "くれますか", "くれませんか", "ほしいです",
+                                        "でしょうか", "か", "ね"]
     private var awaitingContinuation = false
     private var history: [ConversationLine] = []
     private var historyBoundary: Int64 = -1
@@ -49,7 +53,31 @@ final class Turn {
     private var previousGeneration: Task<Void, Never>?
     private var display: Task<Void, Never>?
     private var version = 0
+    private var finishing: [Int: (question: HeardQuestion?, task: Task<Void, Never>)] = [:]
+    // Requests for questions that other words follow count down, apart from the versions of the current turn.
+    private var revisions = 0
+    private var kept: (question: String, frame: Int64, start: Int64?)?
+    private var repeatsEarlierSpeech = false
+    // Questions counted when the speaker went on, while one from before the pause may still be recognized.
+    private var unheard: (questions: Int, deadline: ContinuousClock.Instant)?
+    private var asked: HeardQuestion?
+    private var heardQuestions: [HeardQuestion] = []
+    private var droppedQuestions = 0
+    private var questionsHeard: Int { droppedQuestions + heardQuestions.count }
+
+    // A recognized question, numbered from the start of the recording because recognition can revise its words.
+    private struct HeardQuestion {
+        let number: Int
+        let words: String
+        // The question with the recent sentences before it.
+        let text: String
+        let followed: Bool
+        let corrected: Bool
+    }
+
+    private var displayedTurn: Int64?
     private var requested = false
+    private var lastFailure = ""
     private var candidate: ReplyCandidate?
     private var askedFinal: Int64 = -1
     private var active = true
@@ -95,7 +123,7 @@ final class Turn {
     #endif
 
     // Connect reply generation to the selected model, references and display.
-    init(engine: ModelEngine, choice: ModelChoice, snapshot: KnowledgeSnapshot?, terminal: Terminal) {
+    init(engine: ModelEngine, choice: ModelChoice, snapshot: KnowledgeSnapshot?, terminal: any MeetingDisplay) {
         self.engine = engine
         self.choice = choice
         self.snapshot = snapshot
@@ -111,7 +139,160 @@ final class Turn {
         display = nil
         candidate = nil
         requested = false
+        asked = nil
         if clear && !readingSuggestion { clearSuggestion() }
+    }
+
+    // Answer with another model, withdrawing requests that still wait to reach the earlier one.
+    func use(_ choice: ModelChoice) {
+        withdrawKeptReplies()
+        if !visible { invalidate(clear: false) }
+        self.choice = choice
+    }
+
+    // Cancel the replies kept from earlier in the conversation.
+    private func withdrawKeptReplies() {
+        finishing.values.forEach { $0.task.cancel() }
+        finishing.removeAll()
+        unheard = nil
+    }
+
+    // Let a reply to a question or a completed statement finish after the conversation moves on.
+    private func keepPendingReply(endsTurn: Bool = false) {
+        guard terminal.keepsReplies,
+              asks(question) || (endsTurn && choice.judgesReplies && completesSentence) else { return }
+        if !visible {
+            if let candidate {
+                Task { [question] in
+                    if await engine.validate(candidate, knowledge: snapshot), active { show(candidate, to: question) }
+                }
+            } else if let generation {
+                finishing[version] = (asked, generation)
+                previousGeneration = generation
+                self.generation = nil
+            } else { return }
+        }
+        kept = (lastSentence(question), position, startFrame)
+    }
+
+    // Ask again when recognition revises a question being answered, unless it turns out not to be a question.
+    private func reviseKeptQuestions(from earlier: [HeardQuestion]) {
+        for (stamp, reply) in finishing {
+            guard let question = reply.question, question.number > droppedQuestions,
+                  !heardQuestions.contains(where: { $0.words == question.words && !$0.corrected }) else { continue }
+            reply.task.cancel()
+            finishing[stamp] = nil
+            // When a question disappears, the next one takes its number.
+            if let revised = heardQuestions.first(where: { $0.number == question.number }), !revised.corrected,
+               !earlier.contains(where: { $0.words == revised.words }) {
+                requestKept(revised, reason: "question_revised")
+            } else { kept = nil }
+        }
+    }
+
+    // Ask questions that were recognized only after the speaker went on, once other words or speech follow them.
+    private func askUnheardQuestions(speechResumed: Bool = false) {
+        guard let unheard, ContinuousClock.now < unheard.deadline else { return }
+        // Recognition can turn a counted question into other words, and the next question takes its number.
+        let counted = min(unheard.questions, questionsHeard)
+        self.unheard?.questions = counted
+        for question in heardQuestions where question.number > counted && !question.corrected && (question.followed || speechResumed) {
+            self.unheard?.questions = question.number
+            requestKept(question, reason: "question_followed")
+        }
+    }
+
+    // Draft a reply to a question that other words already follow.
+    private func requestKept(_ question: HeardQuestion, reason: String) {
+        guard let deadline else { return }
+        let inTurn = Self.sentences(text).joined().contains(question.words)
+        kept = (lastSentence(question.text), position, inTurn ? startFrame : nil)
+        revisions += 1
+        let task = request(question.text, stamp: -revisions, before: deadline, reason: reason)
+        finishing[-revisions] = (question, task)
+        previousGeneration = task
+    }
+
+    // Number recent questions, whichever turn they belong to: recognition can span several turns or lag behind them.
+    private func numberQuestions() {
+        guard terminal.keepsReplies else { return }
+        let sentences = (finalPieces + partials).sorted { $0.start < $1.start }.flatMap { Self.sentences($0.text) }
+        let places = sentences.indices.filter { asks(sentences[$0]) }
+        heardQuestions = places.enumerated().map { offset, place in
+            // Wait for the end of the next sentence, because "違う" can also begin an ordinary one.
+            let next = sentences[(place + 1)...].first ?? ""
+            let ended = partials.isEmpty || place + 2 < sentences.count || ["。", "！", "!"].contains(where: next.hasSuffix)
+            let corrected = ended && !["？", "?"].contains(where: next.hasSuffix) &&
+                Self.corrections.contains(next.trimmingCharacters(in: .punctuationCharacters))
+            return HeardQuestion(number: droppedQuestions + offset + 1, words: lastSentence(sentences[place]),
+                                 text: sentences[...place].joined(), followed: place < sentences.count - 1, corrected: corrected)
+        }
+    }
+
+    // Drop speech from before the current turn once a question in it would be too old to answer.
+    private func dropEarlierPieces() {
+        guard let startFrame else { return }
+        let isOld = { [position] (piece: SpeechPiece) in piece.end <= min(startFrame, position - 288_000) }
+        droppedQuestions += finalPieces.filter(isOld).flatMap { Self.sentences($0.text) }.count(where: asks)
+        finalPieces.removeAll(where: isOld)
+        numberQuestions()
+    }
+
+    private var completesSentence: Bool { question.last.map { "。！？!?".contains($0) } == true }
+
+    // Recognition can repeat a kept question in the text of the next turn.
+    private var alreadyKept: Bool {
+        kept.map {
+            position - $0.frame < 288_000 && $0.question == lastSentence(question) && ($0.start == startFrame || repeatsEarlierSpeech)
+        } ?? false
+    }
+
+    // Compare questions without earlier sentences or a polite ending, which recognition may still revise.
+    private func lastSentence(_ text: String) -> String {
+        withoutPoliteEnding(Self.sentences(text).last?.trimmingCharacters(in: CharacterSet(charactersIn: "。！？!?")) ?? "")
+    }
+
+    // Remove polite endings, even unfinished ones, from words that ask for a reply without them.
+    private func withoutPoliteEnding(_ words: String) -> String {
+        for ending in Self.politeEndings {
+            for count in 1...ending.count where words.hasSuffix(ending.prefix(count)) {
+                let question = String(words.dropLast(count))
+                // An introduction also calls for a reply, but "か" turns it into a question of its own.
+                if engine.expectsReply(question), !KnowledgeSnapshot.isIntroduction(question) { return withoutPoliteEnding(question) }
+            }
+        }
+        return words
+    }
+
+    // Check whether text asks for a reply or confirmation, even while recognition is adding a polite ending.
+    private func asks(_ text: String) -> Bool {
+        let words = lastSentence(text)
+        return engine.expectsReply(text) || engine.expectsReply(words) || (words.hasSuffix("よね") && words != "そうですよね")
+    }
+
+    // Split recognized text after its punctuation, without spaces, whose positions can change.
+    private static func sentences(_ text: String) -> [String] {
+        text.filter { !$0.isWhitespace }.matches(of: /[^。！？!?]+[。！？!?]*/).map { String($0.output) }
+    }
+
+    // Display a reply with the question it answers, replacing an earlier one only for the same turn.
+    private func show(_ candidate: ReplyCandidate, to question: String, turn: Int64? = nil) {
+        #if MEETING_TESTING
+        let write = TimingTrace.begin("terminal_write", context: traceContext)
+        #endif
+        terminal.suggestion(candidate.text, citations: candidate.citations, to: question,
+                            revising: turn != nil && displayedTurn == turn)
+        displayedTurn = turn
+        if let reason = candidate.reason {
+            Task { [terminal] in
+                if let reason = await reason.value { terminal.explain(candidate.text, to: question, reason: reason) }
+            }
+        }
+        #if MEETING_TESTING
+        let writtenAt = DispatchTime.now().uptimeNanoseconds
+        write?.finish("displayed", at: writtenAt)
+        testDisplay(candidate.text, citations: candidate.citations, at: writtenAt)
+        #endif
     }
 
     // Clear the current terminal suggestion and its display state.
@@ -130,6 +311,7 @@ final class Turn {
         trace("turn_end", detail: "segment_stopped", fields: ["lastVoiceFrame": lastVoice])
         #endif
         active = false
+        withdrawKeptReplies()
         invalidate(clear: false)
         clearSuggestion()
     }
@@ -139,7 +321,10 @@ final class Turn {
         position = frame.start + Int64(frame.zoom.count)
         let mic = !frame.echoOnly && CaptureVoice.isVoiced(frame.microphone)
         let zoom = CaptureVoice.isVoiced(frame.zoom)
-        if mic {
+        if mic && terminal.keepsReplies {
+            // Speaking or microphone noise must not hide a reply the user may be reading.
+            lastMic = position
+        } else if mic {
             if !micSpeaking {
                 #if MEETING_TESTING
                 trace("cancel_revision", detail: "microphone_started")
@@ -161,21 +346,31 @@ final class Turn {
         if zoom {
             if !lastZoomVoiced {
                 let changedSpeaker = !mic && lastMic > lastVoice && lastMic <= frame.start
+                // A question that still waits for its last words or punctuation would be lost among those that follow.
+                if terminal.keepsReplies, changedSpeaker || frame.start - lastVoice >= 14_400,
+                   let deadline, ContinuousClock.now < deadline {
+                    if !requested, !alreadyKept, asks(question) {
+                        prepareReply(before: deadline, reason: "speech_resumed")
+                    }
+                    askUnheardQuestions(speechResumed: true)
+                    unheard = (questionsHeard, deadline)
+                }
                 if startFrame == nil || changedSpeaker || frame.start - lastVoice >= 28_800 {
                     #if MEETING_TESTING
                     trace("turn_end", detail: "next_turn", fields: ["lastVoiceFrame": lastVoice])
                     traceState = [:]
                     #endif
+                    keepPendingReply(endsTurn: true)
                     let previousText = textThrough >= lastVoice ? text : ""
                     previousSuppressedSpeech = spokenOver ? (lastVoice, previousText) : nil
                     startFrame = frame.start
-                    spokenOver = mic
+                    spokenOver = mic && !terminal.keepsReplies
                     precedingMic = lastMic
                     text = ""
                     question = ""
                     textThrough = -1
                     awaitingContinuation = false
-                    finalPieces.removeAll { $0.end <= frame.start }
+                    dropEarlierPieces()
                     #if MEETING_TESTING
                     trace("turn_start")
                     #endif
@@ -183,6 +378,7 @@ final class Turn {
                     #if MEETING_TESTING
                     trace("cancel_revision", detail: "speech_resumed")
                     #endif
+                    keepPendingReply()
                 }
                 voiceStart = frame.start
                 invalidate(clear: !micSpeaking)
@@ -207,9 +403,10 @@ final class Turn {
         #endif
         finalized = max(finalized, through)
         finalPieces.append(contentsOf: final)
-        // Earlier turns are supplied through the conversation history.
-        if let startFrame { finalPieces.removeAll { $0.end <= startFrame } }
         partials = partial
+        let earlierQuestions = heardQuestions
+        // Earlier turns are supplied through the conversation history.
+        dropEarlierPieces()
         guard let startFrame else { return }
         let pieces = (finalPieces + partials).filter { $0.end > startFrame && $0.start < position + 960 }
             .compactMap { piece in
@@ -219,6 +416,7 @@ final class Turn {
                 return piece
             }
             .sorted { $0.start < $1.start }
+        repeatsEarlierSpeech = pieces.last.map { $0.start < startFrame } ?? false
         let nowText = pieces.map(\.text).joined()
         #if MEETING_TESTING
         let previousTextThrough = textThrough
@@ -239,15 +437,28 @@ final class Turn {
             text = nowText
             changedAt = .now
         }
-        let questionChanged = question != revisedQuestion
+        let sameRequest = terminal.keepsReplies && asks(question) && asks(revisedQuestion) &&
+            lastSentence(question) == lastSentence(revisedQuestion)
+        let questionChanged = question != revisedQuestion && !sameRequest
+        if sameRequest { question = revisedQuestion }
         if questionChanged || continuationChanged || (hadCurrentWords && textThrough <= voiceStart) {
             #if MEETING_TESTING
             trace("cancel_revision", detail: "asr_changed")
             #endif
+            if let asked {
+                if heardQuestions.contains(where: { !$0.corrected && ($0.words == asked.words || ($0.followed && $0.number == asked.number)) }) {
+                    keepPendingReply()
+                } else if let deadline {
+                    // Its revised words need a new request, even if others follow them at once.
+                    unheard = (asked.number - 1, deadline)
+                }
+            }
             question = revisedQuestion
             questionChangedAt = changedAt
             invalidate(clear: !micSpeaking)
         }
+        reviseKeptQuestions(from: earlierQuestions)
+        askUnheardQuestions()
         #if MEETING_TESTING
         if changed || continuationChanged || !final.isEmpty || finalized != previousWatermark || textThrough != previousTextThrough {
             trace("asr_update", detail: questionChanged ? "text_changed" : (changed ? "equivalent_text" : "progress"),
@@ -300,13 +511,16 @@ final class Turn {
         finalized >= lastVoice && partials.allSatisfy { $0.start >= lastVoice }
     }
 
+    // Final recognition takes too long when an earlier reply can stay beside a revised one.
+    private var displayReady: Bool { recognitionReady || terminal.keepsReplies }
+
     // Track whether the preceding microphone speech has been transcribed.
     func microphoneRecognition(through frame: Int64, pending: [SpeechPiece]) {
         let wasReady = microphoneContextReady
         let wasMissing = microphoneContextMissing
         finalizedMic = frame
         pendingMicStart = pending.lazy.map(\.start).min()
-        if wasReady && (!microphoneContextReady || wasMissing != microphoneContextMissing) {
+        if wasReady && !settled && (!microphoneContextReady || wasMissing != microphoneContextMissing) {
             invalidate(clear: !micSpeaking)
         }
     }
@@ -315,6 +529,9 @@ final class Turn {
     func microphoneFinalizationCompleted(through frame: Int64) {
         completedMicFinalization = max(completedMicFinalization, frame)
     }
+
+    // A displayed reply stays unchanged when late context arrives.
+    private var settled: Bool { terminal.keepsReplies && visible }
 
     private var hasPendingMicrophoneContext: Bool {
         pendingMicStart.map { $0 < precedingMic } == true
@@ -339,13 +556,91 @@ final class Turn {
         historyOmitsMic = omitMic
         // Untranscribed recent speech may supersede an older statement by the user.
         let input = lines.filter { $0.endFrame <= boundary && (!omitMic || $0.source != .mic) }.sorted { $0.startFrame < $1.startFrame }
-            .suffix(6).map { ConversationLine(speaker: $0.source.label, text: $0.text) }
+            .suffix(12).map { ConversationLine(speaker: $0.source.label, text: $0.text) }
         if history != input {
             history = input
             #if MEETING_TESTING
             trace("cancel_revision", detail: "history_changed")
             #endif
-            invalidate(clear: !micSpeaking)
+            if !settled { invalidate(clear: !micSpeaking) }
+        }
+    }
+
+    // Start drafting a reply to the current question.
+    private func prepareReply(before deadline: ContinuousClock.Instant, reason: String) {
+        requested = true
+        if asks(question) {
+            asked = heardQuestions.last
+            unheard?.questions = questionsHeard
+        }
+        generation = request(question, stamp: version, before: deadline, reason: reason)
+    }
+
+    // Draft a reply and show it, or hold it until the current turn is ready to display it.
+    private func request(_ question: String, stamp: Int, before deadline: ContinuousClock.Instant,
+                         reason: String) -> Task<Void, Never> {
+        // An unfinished ending can make a question look incomplete to the model.
+        let question = engine.expectsReply(question) ? question : withoutPoliteEnding(question)
+        // Untranscribed recent speech may supersede an older statement by the user.
+        let context = microphoneContextReady ? history : history.filter { $0.speaker != AudioSource.mic.label }
+        // Other choices can draft on this Mac, where one reply has to finish before another starts.
+        let previous = choice.judgesReplies ? nil : previousGeneration
+        #if MEETING_TESTING
+        let attempt = traceContext
+        trace("reply_scheduled", detail: reason, fields: ["lastVoiceFrame": lastVoice, "positionFrame": position])
+        #endif
+        return Task { [weak self, engine, choice, snapshot] in
+            defer {
+                if let self {
+                    finishing[stamp] = nil
+                    if version == stamp { generation = nil }
+                }
+            }
+            do {
+                #if MEETING_TESTING
+                let wait = previous == nil ? nil : TimingTrace.begin("previous_reply", context: attempt)
+                #endif
+                await previous?.value
+                #if MEETING_TESTING
+                wait?.finish(Task.isCancelled ? "cancelled" : "completed")
+                #endif
+                try Task.checkCancellation()
+                let current: @Sendable () async -> Bool = { [weak self] in await self?.current(stamp) == true }
+                let result: ReplyCandidate?
+                #if MEETING_TESTING
+                result = try await TimingTrace.$context.withValue(attempt) {
+                    try await TimingTrace.measure("reply") {
+                        try await engine.reply(question: question, history: context, knowledge: snapshot,
+                                               choice: choice, isCurrent: current, deadline: deadline)
+                    }
+                }
+                #else
+                result = try await engine.reply(question: question, history: context, knowledge: snapshot,
+                                                choice: choice, isCurrent: current, deadline: deadline)
+                #endif
+                guard let self, self.current(stamp) else {
+                    #if MEETING_TESTING
+                    TimingTrace.point("reply_outcome", context: attempt,
+                                      detail: .now >= deadline ? "deadline" : "stale")
+                    #endif
+                    return
+                }
+                if finishing[stamp] != nil {
+                    if let result, await engine.validate(result, knowledge: snapshot), self.current(stamp) { show(result, to: question) }
+                } else { candidate = result }
+                #if MEETING_TESTING
+                TimingTrace.point("reply_outcome", context: attempt,
+                                  detail: result == nil ? "no_candidate" : "candidate")
+                #endif
+            } catch {
+                #if MEETING_TESTING
+                TimingTrace.point("reply_outcome", context: attempt, detail: TimingTrace.outcome(error))
+                #endif
+                if let self, self.current(stamp), lastFailure != error.localizedDescription {
+                    lastFailure = error.localizedDescription
+                    terminal.status("返答案を休止しました（" + lastFailure + "）")
+                }
+            }
         }
     }
 
@@ -384,63 +679,13 @@ final class Turn {
             return
         }
         let stableQuestion = questionChangedAt.duration(to: .now) >= .milliseconds(300)
-        let complete = question.last.map { "。！？!?".contains($0) } == true
-        let readyAtVoiceEnd = silence >= 9_600 && (recognitionReady || (textThrough >= lastVoice && complete))
-        if !requested, stableQuestion || readyAtVoiceEnd {
-            requested = true
-            let stamp = version
-            let question = self.question, context = history
-            let previous = previousGeneration
-            #if MEETING_TESTING
-            let attempt = traceContext
-            trace("reply_scheduled", detail: stableQuestion ? "stable_text" : "complete_tail",
-                  fields: ["lastVoiceFrame": lastVoice, "positionFrame": position])
-            #endif
-            generation = Task { [weak self, engine, choice, snapshot] in
-                defer { if let self, self.version == stamp { self.generation = nil } }
-                do {
-                    #if MEETING_TESTING
-                    let wait = previous == nil ? nil : TimingTrace.begin("previous_reply", context: attempt)
-                    #endif
-                    await previous?.value
-                    #if MEETING_TESTING
-                    wait?.finish(Task.isCancelled ? "cancelled" : "completed")
-                    #endif
-                    try Task.checkCancellation()
-                    let current: @Sendable () async -> Bool = { [weak self] in await self?.current(stamp) == true }
-                    let result: ReplyCandidate?
-                    #if MEETING_TESTING
-                    result = try await TimingTrace.$context.withValue(attempt) {
-                        try await TimingTrace.measure("reply") {
-                            try await engine.reply(question: question, history: context, knowledge: snapshot,
-                                                   choice: choice, isCurrent: current, deadline: deadline)
-                        }
-                    }
-                    #else
-                    result = try await engine.reply(question: question, history: context, knowledge: snapshot,
-                                                    choice: choice, isCurrent: current, deadline: deadline)
-                    #endif
-                    guard let self, self.current(stamp) else {
-                        #if MEETING_TESTING
-                        TimingTrace.point("reply_outcome", context: attempt,
-                                          detail: .now >= deadline ? "deadline" : "stale")
-                        #endif
-                        return
-                    }
-                    candidate = result
-                    #if MEETING_TESTING
-                    TimingTrace.point("reply_outcome", context: attempt,
-                                      detail: result == nil ? "no_candidate" : "candidate")
-                    #endif
-                } catch {
-                    #if MEETING_TESTING
-                    TimingTrace.point("reply_outcome", context: attempt, detail: TimingTrace.outcome(error))
-                    #endif
-                    if let self, self.current(stamp) { terminal.status("返答案を休止しました（" + error.localizedDescription + "）") }
-                }
-            }
+        let readyAtVoiceEnd = silence >= 9_600 && (recognitionReady || (textThrough >= lastVoice && completesSentence))
+        // Requests to hosted models cost money, and recognition can take a second to add the end of a sentence.
+        let paused = !choice.judgesReplies || silence >= (completesSentence ? 9_600 : 52_800)
+        if !requested, !alreadyKept, (stableQuestion && paused) || readyAtVoiceEnd {
+            prepareReply(before: deadline, reason: stableQuestion ? "stable_text" : "complete_tail")
         }
-        guard !visible, display == nil, let candidate, recognitionReady, silence >= 28_800 else { return }
+        guard !visible, display == nil, let candidate, displayReady, silence >= 28_800 else { return }
         let stamp = version
         #if MEETING_TESTING
         let attempt = traceContext
@@ -459,20 +704,12 @@ final class Turn {
                 #endif
                 return
             }
-            guard recognitionReady else {
+            guard displayReady else {
                 display = nil
                 return
             }
             if valid {
-                #if MEETING_TESTING
-                let write = TimingTrace.begin("terminal_write", context: attempt)
-                #endif
-                terminal.suggestion(candidate.text, citations: candidate.citations)
-                #if MEETING_TESTING
-                let writtenAt = DispatchTime.now().uptimeNanoseconds
-                write?.finish("displayed", at: writtenAt)
-                testDisplay(candidate.text, citations: candidate.citations, at: writtenAt)
-                #endif
+                show(candidate, to: question, turn: startFrame)
                 visible = true
             } else {
                 #if MEETING_TESTING
@@ -487,7 +724,8 @@ final class Turn {
 
     // Check whether a pending reply still belongs to the active turn.
     private func current(_ stamp: Int) -> Bool {
-        active && version == stamp && !spokenOver && !micSpeaking && microphoneContextReady && textThrough > voiceStart &&
+        if finishing[stamp] != nil { return active }
+        return active && version == stamp && !spokenOver && !micSpeaking && microphoneContextReady && textThrough > voiceStart &&
             (deadline.map { ContinuousClock.now < $0 } ?? false)
     }
 }
