@@ -77,7 +77,6 @@ struct Probe {
             case "capture-interior-normal-tail":
                 gaps = []
                 shortTail = true
-            case "capture-interior-quiet": silent = true
             case "capture-interior-silent":
                 gaps = []
                 silent = true

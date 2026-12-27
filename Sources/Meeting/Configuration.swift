@@ -49,10 +49,7 @@ struct Configuration: Sendable {
     private static func url(_ path: String) throws -> URL {
         guard !path.isEmpty, !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
         else { throw MeetingError("パスが空か、改行などの制御文字を含んでいます") }
-        let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL
-        guard !url.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
-        else { throw MeetingError("保存先の絶対パスが制御文字を含んでいます") }
-        return url
+        return URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL
     }
 
     // Decode required or optional settings from disk.

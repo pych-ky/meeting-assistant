@@ -1,3 +1,8 @@
+# Ignore local build outputs and Python bytecode caches.
+
+# Swift
 .build/
 .swiftpm/
+
+# Python
 __pycache__/

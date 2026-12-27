@@ -1,5 +1,4 @@
-// Record timing events for controlled meeting checks.
-#if MEETING_TESTING
+// Record timing events for controlled meeting checks. Only test builds open a trace.
 import Darwin
 import Dispatch
 import Foundation
@@ -79,7 +78,11 @@ enum TimingTrace {
         func flush() { queue.sync {} }
     }
 
+    #if MEETING_TESTING
     private static let writer = ProcessInfo.processInfo.environment["MEETING_TEST_TRACE"].flatMap(Writer.init(path:))
+    #else
+    private static let writer: Writer? = nil
+    #endif
     static var enabled: Bool { writer != nil }
 
     // Record an instantaneous trace event.
@@ -94,20 +97,7 @@ enum TimingTrace {
         return Span(name, context: context, detail: detail)
     }
 
-    // Measure synchronous work and record its outcome.
-    static func measure<Value>(_ name: String, detail: String? = nil, _ operation: () throws -> Value) rethrows -> Value {
-        guard let span = begin(name, detail: detail) else { return try operation() }
-        do {
-            let value = try operation()
-            span.finish("completed")
-            return value
-        } catch {
-            span.finish(outcome(error))
-            throw error
-        }
-    }
-
-    // Measure asynchronous work and record its outcome.
+    // Measure work and record its outcome.
     static func measure<Value>(_ name: String, detail: String? = nil,
                                isolation: isolated (any Actor)? = #isolation,
                                _ operation: () async throws -> Value) async rethrows -> Value {
@@ -151,4 +141,3 @@ enum TimingTrace {
                             detail: detail, fields: fields.isEmpty ? nil : fields))
     }
 }
-#endif

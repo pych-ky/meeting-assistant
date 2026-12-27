@@ -52,8 +52,7 @@ struct KnowledgeInput: Codable, Sendable {
     // Resolve the configured reference path.
     fileprivate func resolvedURL() throws -> URL {
         let expanded = NSString(string: path).expandingTildeInPath
-        guard !expanded.isEmpty, expanded.hasPrefix("/"),
-              !expanded.utf8.contains(0) else {
+        guard expanded.hasPrefix("/") else {
             throw KnowledgeError.message("資料のパスには絶対パスを指定してください")
         }
         let original = URL(fileURLWithPath: expanded).standardizedFileURL
@@ -670,14 +669,9 @@ struct KnowledgeSnapshot: Sendable {
                                   currentInputs: (@Sendable () throws -> [KnowledgeInput])?) throws -> Self {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        guard fileType(directory) == .typeDirectory, chmod(directory.path, 0o700) == 0 else {
-            throw KnowledgeError.message("資料の索引のアクセス権を設定できません")
-        }
         let key = knowledgeDigest(knowledgeJSON(inputs))
         let target = directory.appendingPathComponent("v3-\(key).sqlite3")
-        if fileType(target) == .typeRegular,
-           chmod(target.path, 0o600) == 0,
-           let database = try? KnowledgeDatabase(target, readOnly: true),
+        if let database = try? KnowledgeDatabase(target, readOnly: true),
            (try? database.version()) == inventory.version {
             return .init(version: inventory.version, databaseURL: target, inputs: inputs,
                          currentInputs: currentInputs)
@@ -700,8 +694,7 @@ struct KnowledgeSnapshot: Sendable {
             for doc in GitKnowledge.documents(repository) { try database.add(doc) }
         }
         try database.execute("COMMIT")
-        guard try Inventory(inputs).version == version,
-              rename(temporary.path, target.path) == 0 else {
+        guard rename(temporary.path, target.path) == 0 else {
             throw KnowledgeError.message("資料の索引を更新できませんでした")
         }
         return .init(version: version, databaseURL: target, inputs: inputs, currentInputs: currentInputs)
@@ -761,11 +754,12 @@ struct KnowledgeSnapshot: Sendable {
         let workQuestion = Self.needsEvidence(text)
         let hasPRContext = history.contains { !prNumbers($0.text, includeBareNumber: false).isEmpty }
         let numbers = prNumbers(text, includeBareNumber: hasPRContext || workQuestion)
-        let recentReference = history.reversed().first { line in
-            !prNumbers(line.text).isEmpty || !commitReferences(line.text).isEmpty
-        }?.text ?? ""
+        var earlier: String?
         var unresolvedFollowUp = false
         if explicitKeys.isEmpty, numbers.isEmpty, commits.isEmpty {
+            let recentReference = history.reversed().first { line in
+                !prNumbers(line.text).isEmpty || !commitReferences(line.text).isEmpty
+            }?.text
             // Find documents explicitly named in an utterance.
             func namedDocuments(_ utterance: String) throws -> [KnowledgeDocument] {
                 let terms = knowledgeTerms(utterance)
@@ -811,7 +805,7 @@ struct KnowledgeSnapshot: Sendable {
             }
             if !named.isEmpty {
                 let keys = Set(named.flatMap(\.pr))
-                let previousNumbers = prNumbers(recentReference)
+                let previousNumbers = prNumbers(recentReference ?? "")
                 let resolved = keys.count > 1 ? keys.filter { key in
                     previousNumbers.contains(where: { key.hasSuffix("/pull/" + $0) })
                 } : keys
@@ -819,23 +813,20 @@ struct KnowledgeSnapshot: Sendable {
                 let docs = named.filter { $0.pr.contains(key) }
                 return .needsEvidence(excerpts(docs, question: question), identified: true)
             }
+            let change = ["変更", "再試行", "リトライ", "プルリク", "コミット", "差分", "の理由"]
+            let followUp = ["なぜ", "どうして", "理由", "目的", "経緯"].contains(where: text.contains) &&
+                ["減ら", "増や", "変え", "直し", "削", "追加", "切り替", "それ", "そう"].contains(where: text.contains)
+            if followUp || change.contains(where: text.contains) {
+                earlier = recentReference
+            }
         }
-        let change = ["変更", "再試行", "リトライ", "プルリク", "コミット", "差分", "の理由"]
-        let followUp = ["なぜ", "どうして", "理由", "目的", "経緯"].contains(where: text.contains) &&
-            ["減ら", "増や", "変え", "直し", "削", "追加", "切り替", "それ", "そう"].contains(where: text.contains)
-        let relatesToChange = followUp || change.contains(where: text.contains)
-        let earlier = relatesToChange ? recentReference : ""
-        let keys = explicitKeys.isEmpty && numbers.isEmpty && commits.isEmpty ? prKeys(earlier) : explicitKeys
-        let requestedNumbers = numbers.isEmpty && keys.isEmpty && commits.isEmpty ? prNumbers(earlier) : numbers
-        let requestedCommits = commits.isEmpty && keys.isEmpty && requestedNumbers.isEmpty ?
-            commitReferences(earlier) : commits
-        if let key = keys.last {
+        if let key = explicitKeys.last ?? earlier.flatMap({ prKeys($0).last }) {
             let docs = try database.queryDocuments(
                 "SELECT metadata FROM documents JOIN refs ON document = documents.rowid WHERE ref = ?", [key]
             )
             return .needsEvidence(excerpts(docs.filter(eligible), question: question), identified: true)
         }
-        if let number = requestedNumbers.last {
+        if let number = numbers.last ?? earlier.flatMap({ prNumbers($0).last }) {
             let docs = try database.queryDocuments(
                 "SELECT metadata FROM documents JOIN refs ON document = documents.rowid WHERE ref LIKE ?", ["%/pull/\(number)"]
             )
@@ -846,7 +837,7 @@ struct KnowledgeSnapshot: Sendable {
             let matches = valid.filter { doc in selected.map { doc.pr.contains($0) } ?? false }
             return .needsEvidence(excerpts(matches, question: question), identified: selected != nil)
         }
-        if let commit = requestedCommits.last {
+        if let commit = commits.last ?? earlier.flatMap({ commitReferences($0).last }) {
             let docs = try database.queryDocuments(
                 "SELECT metadata FROM documents JOIN refs ON document = documents.rowid WHERE ref LIKE ?", [commit + "%"]
             )

@@ -21,8 +21,8 @@ import wave
 DARWIN_FWASWRITTEN = 0x00010000
 
 
+# Keep the terminal session alive while the parent checks the final termios settings.
 def supervise(status, release, command):
-    # Keep the terminal session alive while the parent checks the final termios settings.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     child = subprocess.Popen(command)
     os.close(1)
@@ -360,9 +360,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("meeting", type=Path, help="The ./meeting wrapper from the MEETING_TESTING build")
     parser.add_argument("--evidence", type=Path)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--one-analyzer", action="store_true")
-    mode.add_argument("--waiting-only", action="store_true")
+    parser.add_argument("--one-analyzer", action="store_true")
     arguments = parser.parse_args()
     evidence = arguments.evidence or Path(tempfile.mkdtemp(prefix="meeting-terminal-"))
     evidence = evidence.resolve()
@@ -370,7 +368,4 @@ if __name__ == "__main__":
     command = arguments.meeting.absolute()
     assert command.name == "meeting" and command.is_file(), command
     print(f"EVIDENCE {evidence}", flush=True)
-    if arguments.waiting_only:
-        run_waiting_terminal(command, evidence)
-    else:
-        (run_one_analyzer if arguments.one_analyzer else run)(command, evidence)
+    (run_one_analyzer if arguments.one_analyzer else run)(command, evidence)

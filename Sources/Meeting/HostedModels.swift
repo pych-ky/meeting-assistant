@@ -15,6 +15,7 @@ enum ModelProvider: String, Codable, Sendable {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: setting) }
     }
 
+    // Check whether OpenAI serves the model directly.
     // OpenAI doesn't serve its open-weight models or other companies' models.
     static func openAIServes(_ id: String) -> Bool {
         (id.hasPrefix("openai/") || id.hasPrefix("~openai/")) && !id.hasPrefix("openai/gpt-oss")
@@ -239,6 +240,7 @@ struct HostedModels: Sendable {
 
         private enum CodingKeys: CodingKey { case code }
 
+        // Decode a provider error code whether numeric or string.
         // OpenRouter numbers its errors, and OpenAI names them.
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)

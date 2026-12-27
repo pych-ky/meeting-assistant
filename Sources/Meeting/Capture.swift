@@ -1,5 +1,4 @@
 // Align microphone and Zoom packets on the recording timeline.
-import Foundation
 
 enum AudioSource: String, Codable, CaseIterable, Sendable {
     case mic, zoom
@@ -144,7 +143,7 @@ final class AudioCapture: @unchecked Sendable {
             (.mic, micTimeline.end, micTimeline.gaps), (.zoom, zoomTimeline.end, zoomTimeline.gaps),
         ]
         var gaps = inputs.flatMap { source, _, ranges -> [CaptureGap] in
-            return ranges.compactMap { range in
+            ranges.compactMap { range in
                 let stop = min(range.upperBound, end)
                 guard range.lowerBound < stop else { return nil }
                 return CaptureGap(source: source, startFrame: range.lowerBound, endFrame: stop)

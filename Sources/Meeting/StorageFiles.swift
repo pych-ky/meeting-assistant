@@ -24,11 +24,6 @@ enum StorageFiles {
         )
     }
 
-    // Identify a regular file at the given path.
-    static func regularFile(_ url: URL) -> Bool {
-        stamp(of: url) != nil
-    }
-
     // Capture file metadata for later comparison.
     static func stamp(of url: URL) -> StorageFileStamp? {
         var info = stat()
@@ -40,18 +35,6 @@ enum StorageFiles {
             changedSeconds: info.st_ctimespec.tv_sec,
             changedNanoseconds: info.st_ctimespec.tv_nsec
         )
-    }
-
-    // Return the directory path used by storage operations.
-    static func directoryPath(_ url: URL) -> String {
-        let path = url.path
-        return path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
-    }
-
-    // Identify a directory without following a replacement link.
-    static func regularDirectory(_ url: URL) -> Bool {
-        var info = stat()
-        return lstat(directoryPath(url), &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
     }
 
     // Resolve a usable storage directory.
@@ -214,12 +197,7 @@ struct PCMChunk: Sendable {
     init(url: URL) throws {
         let parts = url.deletingPathExtension().lastPathComponent.split(separator: "-")
         guard parts.count == 4,
-              let segment = Int(parts[0]), segment >= 0,
-              let start = Int64(parts[1]), start >= 0,
-              let count = Int(parts[2]), (1...Self.framesPerChunk).contains(count),
-              start <= Int64.max - Int64(count),
-              parts[3].utf8.count == 64,
-              parts[3].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+              let segment = Int(parts[0]), let start = Int64(parts[1]), let count = Int(parts[2]) else {
             throw StorageError.problem("録音区間名を確認できません（\(url.lastPathComponent)）")
         }
         self.segment = segment
@@ -231,12 +209,8 @@ struct PCMChunk: Sendable {
 
     // Load the chunk and verify its recorded data.
     func read() throws -> Data {
-        guard StorageFiles.regularFile(url) else { throw StorageError.problem("録音区間を開けません（\(start)〜\(end) フレーム）") }
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        guard let data = try file.read(upToCount: count * 4 + 1),
-              data.count == count * 4,
-              StorageFiles.digest(data) == hash else {
+        let data = try Data(contentsOf: url)
+        guard StorageFiles.digest(data) == hash else {
             throw StorageError.problem("録音区間の内容が一致しません（\(start)〜\(end) フレーム）")
         }
         return data
