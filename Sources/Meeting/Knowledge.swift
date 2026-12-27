@@ -653,6 +653,17 @@ struct KnowledgeSnapshot: Sendable {
     private let databaseURL: URL
     private let inputs: [KnowledgeInput]
     private let currentInputs: (@Sendable () throws -> [KnowledgeInput])?
+    private let cloudPaths: Set<String>
+
+    // Remember which files could leave the Mac, because a link can later point to another file.
+    private init(version: String, databaseURL: URL, inputs: [KnowledgeInput],
+                 currentInputs: (@Sendable () throws -> [KnowledgeInput])?) {
+        self.version = version
+        self.databaseURL = databaseURL
+        self.inputs = inputs
+        self.currentInputs = currentInputs
+        cloudPaths = Set(inputs.filter(\.allowCloud).compactMap { try? $0.resolvedURL().path })
+    }
 
     // Build or reuse the database for an inventory.
     fileprivate static func build(inventory: Inventory, inputs: [KnowledgeInput], directory: URL,
@@ -704,6 +715,14 @@ struct KnowledgeSnapshot: Sendable {
         return unique.allSatisfy { document in
             isSelected(document, among: live, forCloud: forCloud) && document.current
         }
+    }
+
+    // Read every file the user allows to leave the Mac, for models that take whole documents.
+    func cloudText() -> String {
+        (liveInputs() ?? []).filter(\.allowCloud).compactMap { input in
+            guard let url = try? input.resolvedURL(), cloudPaths.contains(url.path), let data = readKnowledgeFile(url) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }.joined(separator: "\n\n")
     }
 
     // Read the sources still enabled by the user.

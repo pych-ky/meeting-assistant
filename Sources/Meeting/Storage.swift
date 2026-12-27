@@ -80,6 +80,14 @@ struct SavedMeeting: Sendable {
     let wasAlreadyComplete: Bool
 }
 
+struct StoredMeeting: Identifiable, Sendable {
+    let id: String
+    let startedAt: Date
+    let frames: Int64
+    let excerpt: String
+    let directory: URL
+}
+
 enum StorageError: LocalizedError {
     case problem(String)
     case captureIncomplete(transcript: URL, ranges: String)
@@ -175,6 +183,55 @@ struct MeetingStorage: Sendable {
         }
     }
 
+    // Read a meeting's progress and check that its paths belong to it.
+    private func manifest(in directory: URL) throws -> MeetingManifest? {
+        let url = directory.appending(path: ".state/manifest.json")
+        let attributes = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard attributes.isDirectory == true, attributes.isSymbolicLink == false,
+              StorageFiles.nameExists(url) else { return nil }
+        guard StorageFiles.regularDirectory(url.deletingLastPathComponent()), StorageFiles.regularFile(url) else {
+            throw StorageError.problem("会議の記録情報が通常のファイルではありません")
+        }
+        let manifest = try JSONDecoder().decode(MeetingManifest.self, from: Data(contentsOf: url))
+        guard manifest.version == 1,
+              manifest.meetingID == directory.lastPathComponent,
+              manifest.recordPath == StorageFiles.directoryPath(directory),
+              manifest.summaryPath.hasPrefix("/"),
+              !manifest.summaryPath.contains(where: \.isNewline),
+              URL(filePath: manifest.summaryPath).lastPathComponent == "\(manifest.meetingID).md",
+              manifest.committedThrough >= 0 else {
+            throw StorageError.problem("会議の記録情報と保存先が一致しません")
+        }
+        return manifest
+    }
+
+    // List stored meetings from newest to oldest.
+    func meetings() throws -> [StoredMeeting] {
+        try StorageFiles.fileManager.contentsOfDirectory(
+            at: records, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ).compactMap { directory in
+            guard let manifest = try? manifest(in: directory) else { return nil }
+            let text = (try? String(contentsOf: directory.appending(path: "transcript.md"), encoding: .utf8)) ?? ""
+            let lines = text.dropFirst(MeetingRecord.transcriptHeader.count).split(whereSeparator: \.isNewline)
+            let excerpt = lines.first { $0.hasPrefix("[") }?.split(separator: "] ", maxSplits: 1).last.map(String.init)
+            return StoredMeeting(
+                id: manifest.meetingID, startedAt: manifest.startedAt, frames: manifest.committedThrough,
+                excerpt: excerpt ?? (manifest.artifacts[.transcript] == nil ? "文字起こし前" : "発言なし"),
+                directory: directory
+            )
+        }.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    // Move a meeting's summary and folder to the Trash.
+    func trash(directory: URL) throws {
+        // Keep the folder until the summary is gone so a failed move can be retried from the list.
+        if let manifest = try manifest(in: directory), StorageFiles.nameExists(URL(filePath: manifest.summaryPath)),
+           try manifest.ownsSummary() {
+            try StorageFiles.fileManager.trashItem(at: URL(filePath: manifest.summaryPath), resultingItemURL: nil)
+        }
+        try StorageFiles.fileManager.trashItem(at: directory, resultingItemURL: nil)
+    }
+
     // Find unfinished meetings available for recovery.
     func recoverable(report: (String) -> Void = { _ in }) throws -> [MeetingRecord] {
         let directories = try StorageFiles.fileManager.contentsOfDirectory(
@@ -183,25 +240,9 @@ struct MeetingStorage: Sendable {
             options: [.skipsHiddenFiles]
         )
         return directories.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap { directory in
-            let url = directory.appending(path: ".state/manifest.json")
             do {
-                let attributes = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                guard attributes.isDirectory == true, attributes.isSymbolicLink == false,
-                      StorageFiles.nameExists(url) else { return nil }
-                guard StorageFiles.regularDirectory(url.deletingLastPathComponent()), StorageFiles.regularFile(url) else {
-                    throw StorageError.problem("会議の記録情報が通常のファイルではありません")
-                }
-                let manifest = try JSONDecoder().decode(MeetingManifest.self, from: Data(contentsOf: url))
+                guard let manifest = try manifest(in: directory) else { return nil }
                 let summary = URL(filePath: manifest.summaryPath)
-                guard manifest.version == 1,
-                      manifest.meetingID == directory.lastPathComponent,
-                      manifest.recordPath == StorageFiles.directoryPath(directory),
-                      manifest.summaryPath.hasPrefix("/"),
-                      !manifest.summaryPath.contains(where: \.isNewline),
-                      summary.lastPathComponent == "\(manifest.meetingID).md",
-                      manifest.committedThrough >= 0 else {
-                    throw StorageError.problem("会議の記録情報と保存先が一致しません")
-                }
                 let files: [(Artifact, URL)] = [
                     (.audio, directory.appending(path: "audio.m4a")),
                     (.transcript, directory.appending(path: "transcript.md")),
@@ -260,6 +301,16 @@ private struct MeetingManifest: Codable, Sendable {
     var artifacts: [Artifact: ArtifactProof] = [:]
     var captureGaps: [RecordedCaptureGap]?
     var bookmarks: [Int64]?
+
+    var ownership: String { StorageFiles.digest(Data("\(recordPath)\n\(meetingID)".utf8)) }
+    var summaryMarker: String { "<!-- meeting: \(ownership) -->\n" }
+
+    // Check that the file at the summary's path was made for this meeting.
+    func ownsSummary() throws -> Bool {
+        let handle = try FileHandle(forReadingFrom: URL(filePath: summaryPath))
+        defer { try? handle.close() }
+        return try handle.read(upToCount: summaryMarker.utf8.count) == Data(summaryMarker.utf8)
+    }
 }
 
 actor MeetingRecord {
@@ -684,7 +735,7 @@ actor MeetingRecord {
         make: (URL) throws -> Void
     ) throws {
         try Task.checkCancellation()
-        let temporary = StorageFiles.temporaryURL(for: url, owner: artifact == .summary ? ownership : nil)
+        let temporary = StorageFiles.temporaryURL(for: url, owner: artifact == .summary ? manifest.ownership : nil)
         defer { try? StorageFiles.fileManager.removeItem(at: temporary) }
         try make(temporary)
         let digest = try StorageFiles.digest(file: temporary)
@@ -713,10 +764,6 @@ actor MeetingRecord {
             try Task.checkCancellation()
             try StorageFiles.fileManager.removeItem(at: file)
         }
-    }
-
-    private var ownership: String {
-        StorageFiles.digest(Data("\(manifest.recordPath)\n\(id)".utf8))
     }
 
     // Prepare the saved audio and identify its inputs.
@@ -785,15 +832,10 @@ actor MeetingRecord {
             try StorageFiles.createDirectory(summaryDirectory)
             try discardTemporaries(
                 in: summaryDirectory,
-                prefixes: [".meeting-\(summary.lastPathComponent)-\(ownership)-"]
+                prefixes: [".meeting-\(summary.lastPathComponent)-\(manifest.ownership)-"]
             )
-            let marker = "<!-- meeting: \(ownership) -->\n"
             if try matches(.summary, at: summary, frames: frames, inputHash: transcriptProof.digest) {
-                let handle = try FileHandle(forReadingFrom: summary)
-                defer { try? handle.close() }
-                guard try handle.read(upToCount: marker.utf8.count) == Data(marker.utf8) else {
-                    throw StorageError.problem("要約の会議IDが一致しません")
-                }
+                guard try manifest.ownsSummary() else { throw StorageError.problem("要約の会議IDが一致しません") }
                 return SavedMeeting(transcript: transcript, summary: summary, wasAlreadyComplete: wasPublished && existingAudio && existingTranscript)
             }
             guard !StorageFiles.nameExists(summary) else {
@@ -814,7 +856,7 @@ actor MeetingRecord {
                 throw StorageError.problem("要約が空でした")
             }
             try complete(.summary, at: summary, frames: frames, inputHash: transcriptProof.digest) { output in
-                try StorageFiles.write(Data((marker + "\n" + markdown + bookmarkSection(source)).utf8), to: output)
+                try StorageFiles.write(Data((manifest.summaryMarker + "\n" + markdown + bookmarkSection(source)).utf8), to: output)
             }
         } catch {
             try Task.checkCancellation()

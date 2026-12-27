@@ -6,6 +6,18 @@ import FoundationModels
 enum ModelChoice: Sendable, Equatable {
     case local
     case openAI(String)
+    case hosted(HostedModel)
+
+    var name: String {
+        switch self {
+        case .local: "このMacのAI"
+        case let .openAI(model): model
+        case let .hosted(model): model.name
+        }
+    }
+
+    // Hosted models decide for themselves whether a statement needs a reply.
+    var judgesReplies: Bool { if case .hosted = self { true } else { false } }
 }
 
 struct ConversationLine: Codable, Equatable, Sendable {
@@ -25,6 +37,8 @@ struct ReplyCandidate: Sendable {
     let citations: [String]
     fileprivate let excerpts: [KnowledgeExcerpt]
     fileprivate let cloud: Bool
+    // Supporting facts that arrive after the reply itself.
+    var reason: Task<String?, Never>?
 }
 
 enum MeetingModelError: LocalizedError, Equatable {
@@ -113,23 +127,26 @@ struct ModelEngine: Sendable {
     private let mock: Bool
     private let localMock: (@Sendable (Data, String) async throws -> Data)?
     private let session: URLSession
+    let hosted: HostedModels
 
     // Configure the model engine for normal operation.
-    init() {
+    init(costs: ReplyCosts? = nil) {
         endpoint = URL(string: "https://api.openai.com/v1/responses")!
         mock = false
         localMock = nil
         session = Self.makeSession()
+        hosted = HostedModels(session: session, costs: costs)
     }
 
     #if MEETING_TESTING
     // Use a test endpoint and optional local model substitute.
-    init(testEndpoint: URL, localMock: (@Sendable (Data, String) async throws -> Data)? = nil) {
+    init(testEndpoint: URL, costs: ReplyCosts? = nil, localMock: (@Sendable (Data, String) async throws -> Data)? = nil) {
         precondition(testEndpoint.scheme == "http" && testEndpoint.host == "127.0.0.1")
         endpoint = testEndpoint
         mock = true
         self.localMock = localMock
         session = Self.makeSession()
+        hosted = HostedModels(session: session, costs: costs, mock: testEndpoint)
     }
     #endif
 
@@ -165,6 +182,8 @@ struct ModelEngine: Sendable {
         case .openAI:
             return mock || ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?.isEmpty == false ?
                 nil : "OpenAI APIを使うにはOPENAI_API_KEYを設定してください"
+        case let .hosted(model):
+            return hosted.obstacle(to: model)
         }
     }
 
@@ -183,6 +202,14 @@ struct ModelEngine: Sendable {
             return nil
         }
         let expires = deadline ?? ContinuousClock.now.advanced(by: .seconds(6))
+        if case let .hosted(model) = choice {
+            guard await isCurrent() else { return nil }
+            return try await withModelDeadline(expires) {
+                try await hosted.reply(to: question, history: history, material: knowledge?.cloudText() ?? "", model: model).map {
+                    ReplyCandidate(text: $0.text, citations: [], excerpts: [], cloud: true, reason: $0.reason)
+                }
+            }
+        }
         let history = Array(history.suffix(6))
         for _ in 0..<3 {
             guard await isCurrent(), ContinuousClock.now < expires else { return nil }
@@ -793,7 +820,7 @@ struct ModelEngine: Sendable {
     }
 
     // Decide whether a turn calls for a response.
-    private func expectsReply(_ question: String) -> Bool {
+    func expectsReply(_ question: String) -> Bool {
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let words = text.trimmingCharacters(in: .punctuationCharacters)
         return text.hasSuffix("?") || text.hasSuffix("？") ||
@@ -1334,6 +1361,8 @@ struct ModelEngine: Sendable {
             let source = sourceIDs.count == 1 && !quote.isEmpty && ["grounded", "unknown"].contains(mode) ? sourceIDs : []
             let action = draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "wait" : "reply"
             var text = draft.text
+            // The on-device model can append leftover JSON, which starts by closing a brace that the text never opened.
+            if let reply = text.prefixMatch(of: /((?:[^{}]|\{[^{}]*\})*?)[」"]?\s*\}/) { text = String(reply.1) }
             if changeWithoutReason, mode == "unknown",
                let claim = text.firstMatch(of: /^([^。！？!?]+(?:ました|です))。?$/),
                !["理由", "背景", "目的", "経緯", "ため", "ので", "不明", "確認"].contains(where: text.contains) {
@@ -1701,6 +1730,8 @@ struct ModelEngine: Sendable {
                 }
             case let .openAI(model):
                 return try await openAI(prompt, model: model, purpose: purpose, before: before)
+            case let .hosted(model):
+                throw MeetingModelError.unavailable(model.name + "は返答案だけに使えます")
             }
         }
     }

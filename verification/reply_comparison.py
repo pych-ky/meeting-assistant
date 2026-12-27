@@ -81,6 +81,7 @@ def plan_for(benchmark, source, manifest):
     meeting = journal.parent.parent.name
     docs = read_json(config).get("knowledge", [])
     sources = [source / "Sources/Meeting" / file for file in ("Models.swift", "Knowledge.swift")]
+    sources += [path for name in ("HostedModels.swift", "ReplyCosts.swift") for path in sources[0].parent.glob(name)]
     source_hashes = {file.name: digest(file) for file in sources}
     if manifest:
         expected = dict((Path(file).name, sha) for sha, file in
@@ -183,6 +184,7 @@ def run(benchmark, source, destination, manifest, plan_only=False):
         assert "#if MEETING_COMPARISON" in models.read_text(encoding="utf-8"), "Source must support comparison tracing"
         subprocess.run(["swiftc", "-O", "-target", "arm64-apple-macos26.0", "-swift-version", "6",
                         "-DMEETING_COMPARISON", str(source / "Sources/Meeting/Knowledge.swift"), str(models),
+                        *(str(path) for name in ("HostedModels.swift", "ReplyCosts.swift") for path in models.parent.glob(name)),
                         str(Path(__file__).with_name("ReplyComparison.swift")), "-o", str(binary)], check=True)
     subprocess.run([str(binary), str(destination)], check=True)
 

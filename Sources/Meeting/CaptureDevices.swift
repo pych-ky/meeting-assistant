@@ -244,7 +244,7 @@ final class MicrophoneAudioDevice {
             if await AVCaptureDevice.requestAccess(for: .audio) { return }
         default: break
         }
-        throw CaptureFailure.reason("システム設定の「プライバシーとセキュリティ」→「マイク」で、このコマンドを起動したアプリに許可してください。")
+        throw CaptureFailure.reason("システム設定の「プライバシーとセキュリティ」→「マイク」で、Meeting（ターミナルから起動した場合はターミナル）に許可してください。")
     }
 
     // Route microphone input to its capture ring.
