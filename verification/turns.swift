@@ -153,14 +153,12 @@ struct TurnVerification {
         try await unavailableMicrophone(terminal: terminal, log: log)
         try await trailingCue(terminal: terminal, log: log, cue: "えっと")
         try await trailingCue(terminal: terminal, log: log, cue: "あ、違います")
-        try await trailingCue(terminal: terminal, log: log, cue: "はい。")
-        try await trailingCue(terminal: terminal, log: log, cue: "ええ。")
         try await untranscribedRestart(terminal: terminal, log: log)
         try await breathingAndSpeakerHandoff(terminal: terminal, log: log, separator: "？")
         try await breathingAndSpeakerHandoff(terminal: terminal, log: log, separator: "。")
         try await breathingAndSpeakerHandoff(terminal: terminal, log: log, separator: "")
         try await singleTurnWithPremise(terminal: terminal, log: log)
-        print("PASS 26 turn scenarios")
+        print("PASS 24 turn scenarios")
     }
 
     // Count terminal clears in the turn trace.

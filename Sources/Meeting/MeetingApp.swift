@@ -27,9 +27,7 @@ struct MeetingCommand {
                 MainActor.assumeIsolated {
                     controller.interrupt()
                     terminal.restore()
-                    #if MEETING_TESTING
                     TimingTrace.flush()
-                    #endif
                     Darwin.exit(130)
                 }
             }
@@ -78,7 +76,7 @@ struct MeetingCommand {
         var found = false
         for directory in directories.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
             let file = directory.appending(path: "transcript.md")
-            guard StorageFiles.regularDirectory(directory), StorageFiles.regularFile(file) else { continue }
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
             let text: String
             do { text = try String(contentsOf: file, encoding: .utf8) }
             catch {

@@ -41,6 +41,7 @@ final class CaptureRing: @unchecked Sendable {
     var lastArrival: UInt64 { arrival.load(ordering: .acquiring) }
     var lostSamples: Bool { overflow.load(ordering: .acquiring) }
 
+    // Copy one audio callback packet into the ring buffer.
     // Each input has one producer and one consumer. Release only after copying the entire packet.
     func write(_ samples: UnsafePointer<Float>, frames: Int, stride: Int, hostTime: UInt64, sampleRate: Double) {
         guard frames > 0, sampleRate > 0, hostTime > 0, !lostSamples else { return }

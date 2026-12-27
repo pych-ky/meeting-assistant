@@ -28,32 +28,32 @@ To use the icon instead, open Meeting from your Applications folder. Click the
 icon to start, pause, or resume recording, and right-click it for everything
 else. The two can't run at the same time with the same recording directory.
 
-Join a Zoom meeting using computer audio, then press **Space** in the terminal.
-The first time you record, allow access to your microphone and system audio.
-If the Japanese speech model isn't installed, the tool downloads it when you
-press **Space** to start recording. If the tool can't capture Zoom audio, open
-**Settings → Audio** in Zoom, start the speaker test, and try recording again
-while the test sound plays.
+Join a Zoom meeting using computer audio, then start recording. The first
+time you record, allow access to your microphone and system audio. If the
+Japanese speech model isn't installed, the tool downloads it before recording
+starts. If the tool can't capture Zoom audio, open **Settings → Audio** in
+Zoom, start the speaker test, and try recording again while the test sound
+plays.
 
-- **Space** starts, pauses, or resumes recording. Muting yourself in Zoom
-  does **not** stop the tool from recording your microphone.
-- **Enter** saves the meeting and leaves the tool ready for the next one.
-  The tool ignores **Space** and **Enter** while preparing or saving a recording.
-- **Ctrl+C** exits the tool. If you interrupt recording or saving, the next
-  time you start the tool with the same recording directory, it uses the
-  on-device model to recover the meeting from the audio already saved.
-
-The tool writes suggested replies and their sources to standard error. When
-you press **Enter**, it writes two absolute paths to standard output, one per
-line, only if it saves both files successfully. The transcript path comes
-first, followed by the summary path. Use the **元の音声** (original audio)
-link at the top of the transcript to open the stereo recording. Your microphone
-is on the left channel and Zoom is on the right.
-
-To record audio now and transcribe it later, press **R** while the tool is
-idle. Press **Enter** to save the audio and print its path to standard error.
-The next time you start the tool with the same recording directory, it tries
-to transcribe and summarize the recording on your Mac.
+- In the terminal, **Space** starts, pauses, or resumes recording, and
+  **Enter** saves the meeting. The tool ignores both keys while preparing or
+  saving a recording.
+- Muting yourself in Zoom does **not** stop the tool from recording your
+  microphone.
+- To record audio now and transcribe it later, press **R** while the tool is
+  idle, then **Enter** to save. This doesn't download the speech model. The
+  next time you start the tool with the same recording directory, it tries to
+  transcribe and summarize the recording on your Mac.
+- If you interrupt recording or saving with **Ctrl+C**, the next time you
+  start the tool with the same recording directory, it uses the on-device
+  model to recover the meeting from the audio already saved.
+- Suggested replies, their sources, and the path of an audio-only recording
+  go to standard error. Saving a normal recording writes two absolute paths
+  to standard output (transcript first, then summary) only if both files save
+  successfully.
+- Use the **元の音声** (original audio) link at the top of the transcript to
+  open the stereo recording (left channel: your microphone; right channel:
+  Zoom).
 
 ## Reference material and external models
 
@@ -68,7 +68,7 @@ and transcripts in `~/Meetings/records` and summaries in `~/Meetings/summaries`.
   "replyModel": "local",
   "summaryModel": "local",
   "profiles": {
-    "cloud-fast": {"provider": "openai", "model": "gpt-5-mini"}
+    "cloud-fast": {"provider": "openai", "model": "gpt-6.1-terra"}
   },
   "knowledge": [
     {"kind": "text", "path": "~/Meetings/knowledge"},

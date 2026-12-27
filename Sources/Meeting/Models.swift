@@ -216,22 +216,14 @@ struct ModelEngine: Sendable {
             try Task.checkCancellation()
             let selection: KnowledgeResult
             if KnowledgeSnapshot.deadlineCapabilityQuestion(question) != nil {
-                #if MEETING_TESTING
                 TimingTrace.point("knowledge_search_skipped", detail: "capability_question")
-                #endif
                 selection = .conversational
             } else if let knowledge {
-                #if MEETING_TESTING
-                selection = try TimingTrace.measure("knowledge_search", detail: "question") {
+                selection = try await TimingTrace.measure("knowledge_search", detail: "question") {
                     try knowledge.search(question: question, history: history)
                 }
-                #else
-                selection = try knowledge.search(question: question, history: history)
-                #endif
             } else {
-                #if MEETING_TESTING
                 TimingTrace.point("knowledge_search_skipped", detail: "no_index")
-                #endif
                 selection = KnowledgeSnapshot.needsEvidence(question) ? .needsEvidence([], identified: false) : .conversational
             }
             do {
@@ -271,13 +263,9 @@ struct ModelEngine: Sendable {
         }
         let selectedChoice: ModelChoice
         if case .openAI = choice, !excerpts.isEmpty {
-            #if MEETING_TESTING
             let permission = TimingTrace.begin("cloud_permission")
-            #endif
             let allowed = knowledge?.current(excerpts, forCloud: true) == true
-            #if MEETING_TESTING
             permission?.finish(allowed ? "allowed" : "local_fallback")
-            #endif
             selectedChoice = allowed ? choice : .local
         } else {
             selectedChoice = choice
@@ -330,10 +318,8 @@ struct ModelEngine: Sendable {
             }
             let input = ReplyInput(question: question, history: lines, sources: sources, target: target)
             var result: ModelReply
-            #if MEETING_TESTING
             TimingTrace.point("model_attempt", detail: cloud ? "openai" : "apple",
                               fields: ["attempt": Int64(attempt + 1), "sources": Int64(sources.count)])
-            #endif
             do {
                 let quotes = sources.flatMap { source in
                     source.excerpt.matches(of: /[^。！？!?\n]+[。！？!?]?/).map { String($0.output) }
@@ -356,26 +342,12 @@ struct ModelEngine: Sendable {
                                                                     deadline: deadline, before: preflight)
                     result = try rules.normalized(draft)
                 }
-                #if MEETING_COMPARISON
-                ComparisonTrace.current?.append(.init(
-                    target: target, history: input.history,
-                    sources: zip(sources, excerpts).map {
-                        ComparisonSource(id: $0.0.id, excerpt: $0.0.excerpt, citation: $0.1.document.citation)
-                    },
-                    action: result.action, mode: result.mode, text: result.text,
-                    sourceIDs: result.sourceIDs, supportingQuote: result.supportingQuote
-                ))
-                #endif
             } catch MeetingModelError.context {
                 if !lines.isEmpty { lines.removeFirst() }
                 continue
             }
-            #if MEETING_TESTING
             try await TimingTrace.measure("post_generation_validation") { try await preflight() }
             TimingTrace.point("model_action", detail: ["reply", "wait"].contains(result.action) ? result.action : "invalid")
-            #else
-            try await preflight()
-            #endif
             if !cloud, target == "conversation", invitation {
                 result.text = removingCourtesySentence(result.text)
             }
@@ -393,26 +365,18 @@ struct ModelEngine: Sendable {
                introTerms.isEmpty || introTerms.contains(where: candidate.text.lowercased().contains) {
                 // A noisy question can look conversational while the reply introduces a company fact.
                 if target == "conversation", result.mode == "conversation", !isQuestion(candidate.text) {
-                    #if MEETING_TESTING
                     let search = TimingTrace.begin("knowledge_search", detail: "reply_check")
-                    #endif
                     let evidence = try knowledge?.search(question: candidate.text, history: []) ??
                         (KnowledgeSnapshot.needsEvidence(candidate.text) ? .needsEvidence([], identified: false) : .conversational)
-                    #if MEETING_TESTING
                     search?.finish("completed")
-                    #endif
                     guard case .conversational = evidence else {
-                        #if MEETING_TESTING
                         TimingTrace.point("model_action_rejected", detail: "unsubstantiated_company_fact")
-                        #endif
                         return nil
                     }
                 }
                 return candidate
             }
-            #if MEETING_TESTING
             if result.action == "reply" { TimingTrace.point("model_action_rejected", detail: "invalid_reply") }
-            #endif
             if !repairEvidence, result.action == "reply", result.mode == "grounded",
                quotedEvidence(result, in: input.sources),
                !asksForReason(question) || explicitReason(result, in: input.sources) {
@@ -525,13 +489,14 @@ struct ModelEngine: Sendable {
                 guard !IDs.isEmpty else { return nil }
             }
         case "grounded":
-            guard input.target == "identified", !IDs.isEmpty,
-                  quotedEvidence(result, in: input.sources) else { return nil }
+            guard input.target == "identified" else { return nil }
+            IDs = quotingSources(result, in: input.sources)
+            guard !IDs.isEmpty else { return nil }
+            let quote = cleanedQuote(result.supportingQuote)
             if let cited = text.firstMatch(of: /^(?:この|該当する)?資料(?:の(?:文|記載)から|によると|によれば|では)[、,]\s*(.+)$/),
-               String(cited.1) == cleanedQuote(result.supportingQuote) {
+               String(cited.1) == quote {
                 text = String(cited.1)
             }
-            let quote = cleanedQuote(result.supportingQuote)
             if text.count == quote.count {
                 let differences = zip(text, quote).filter { $0 != $1 }
                 if differences.count == 1, let pair = differences.first,
@@ -542,9 +507,8 @@ struct ModelEngine: Sendable {
             if !asksForReason(input.question) || explicitReason(result, in: input.sources),
                let supporting = groundedSources(text, result: result, input: input, excerpts: excerpts) {
                 IDs = supporting
-            } else {
-                guard statedReasonIsUnconfirmed(text, result: result, input: input, excerpts: excerpts) else { return nil }
-                IDs = quotingSources(result, in: input.sources)
+            } else if !statedReasonIsUnconfirmed(text, result: result, input: input, excerpts: excerpts) {
+                return nil
             }
         default:
             return nil
@@ -1118,7 +1082,6 @@ struct ModelEngine: Sendable {
 
     // Generate a summary from attributed transcript lines.
     func summary(_ lines: [SummaryLine], choice: ModelChoice) async throws -> String {
-        guard !lines.isEmpty else { return "# 要約\n\n発言なし\n" }
         let batchLimit = choice == .local ? 2_100 : 12_000
         var identifiers: [String: String] = [:]
         var originals: [String: SummaryLine] = [:]
@@ -1675,15 +1638,10 @@ struct ModelEngine: Sendable {
             switch choice {
             case .local:
                 if let localMock {
-                    #if MEETING_TESTING
                     try await TimingTrace.measure("pre_generation_validation", detail: "local_mock") { try await before() }
                     let data = try await TimingTrace.measure("generation", detail: "local_mock") {
                         try await localMock(encoded, purpose.name)
                     }
-                    #else
-                    try await before()
-                    let data = try await localMock(encoded, purpose.name)
-                    #endif
                     return try JSONDecoder().decode(Output.self, from: data)
                 }
                 let model = SystemLanguageModel.default
@@ -1696,33 +1654,18 @@ struct ModelEngine: Sendable {
                 }
                 let prompt = Prompt(presented)
                 let schema = try purpose.localSchema()
-                #if MEETING_TESTING
                 try await TimingTrace.measure("local_context_check") {
                     try await Self.checkLocalContext(model, prompt: prompt, instructions: instructions,
                                                      schema: schema, outputTokens: purpose.outputTokens,
                                                      encodedBytes: encoded.count)
                 }
-                #else
-                try await Self.checkLocalContext(model, prompt: prompt, instructions: instructions,
-                                                 schema: schema, outputTokens: purpose.outputTokens,
-                                                 encodedBytes: encoded.count)
-                #endif
                 let session = LanguageModelSession(model: model, instructions: instructions)
-                #if MEETING_TESTING
                 try await TimingTrace.measure("pre_generation_validation", detail: "apple") { try await before() }
-                #else
-                try await before()
-                #endif
                 do {
-                    #if MEETING_TESTING
                     let result = try await TimingTrace.measure("generation", detail: "apple") {
                         try await session.respond(to: prompt, schema: schema, includeSchemaInPrompt: true,
                                                    options: .init(maximumResponseTokens: purpose.outputTokens))
                     }
-                    #else
-                    let result = try await session.respond(to: prompt, schema: schema, includeSchemaInPrompt: true,
-                                                           options: .init(maximumResponseTokens: purpose.outputTokens))
-                    #endif
                     return try JSONDecoder().decode(Output.self, from: Data(result.content.jsonString.utf8))
                 } catch {
                     if Self.isLocalContextError(error) { throw MeetingModelError.context }
@@ -1787,15 +1730,10 @@ struct ModelEngine: Sendable {
             "text": ["format": ["type": "json_schema", "name": purpose.name,
                                 "strict": true, "schema": purpose.schema]],
         ])
-        #if MEETING_TESTING
         try await TimingTrace.measure("pre_generation_validation", detail: "openai_send") { try await before() }
         let (data, response) = try await TimingTrace.measure("generation", detail: "openai_round_trip") {
             try await session.data(for: request)
         }
-        #else
-        try await before()
-        let (data, response) = try await session.data(for: request)
-        #endif
         guard let http = response as? HTTPURLResponse else { throw MeetingModelError.invalidResult }
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 400,

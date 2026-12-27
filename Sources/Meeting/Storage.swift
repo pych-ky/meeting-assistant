@@ -35,10 +35,7 @@ struct StoredAudio: Sendable {
     fileprivate var endFrame: Int64 { startFrame + frameCount }
 
     // Separate the interleaved microphone and Zoom samples.
-    static func channels(of data: Data) throws -> (mic: [Int16], zoom: [Int16]) {
-        guard data.count.isMultiple(of: 4) else {
-            throw StorageError.problem("ステレオPCMのフレームが不完全です")
-        }
+    static func channels(of data: Data) -> (mic: [Int16], zoom: [Int16]) {
         var mic: [Int16] = []
         var zoom: [Int16] = []
         mic.reserveCapacity(data.count / 4)
@@ -134,20 +131,11 @@ struct MeetingStorage: Sendable {
 
     // Resolve storage locations for recordings and summaries.
     init(recordsDir: URL, summariesDir: URL) throws {
-        guard !recordsDir.path.contains(where: \.isNewline), !summariesDir.path.contains(where: \.isNewline) else {
-            throw StorageError.problem("記録先と要約先に改行は使えません")
-        }
         try StorageFiles.createDirectory(recordsDir)
         records = try StorageFiles.resolvedDirectory(recordsDir)
-        guard !records.path.contains(where: \.isNewline) else {
-            throw StorageError.problem("記録先に改行は使えません")
-        }
         lock = try RecordingLock(directory: records)
         try StorageFiles.createDirectory(summariesDir)
         summaries = try StorageFiles.resolvedDirectory(summariesDir)
-        guard !summaries.path.contains(where: \.isNewline) else {
-            throw StorageError.problem("要約先に改行は使えません")
-        }
     }
 
     // Start a new meeting record.
@@ -156,31 +144,19 @@ struct MeetingStorage: Sendable {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd_HHmmss"
-        let timestamp = formatter.string(from: now)
-        while true {
-            let suffix = UUID().uuidString.prefix(8).lowercased()
-            let id = "\(timestamp)-\(suffix)"
-            let directory = records.appending(path: id, directoryHint: .isDirectory)
-            let summary = summaries.appending(path: "\(id).md")
-            var summaryInfo = stat()
-            if lstat(summary.path, &summaryInfo) == 0 { continue }
-            guard errno == ENOENT else { throw StorageFiles.failure("要約先を確認できません", summary) }
-            guard mkdir(directory.path, 0o700) == 0 else {
-                if errno == EEXIST { continue }
-                throw StorageFiles.failure("会議フォルダを作成できません", directory)
-            }
-            let manifest = MeetingManifest(
-                meetingID: id,
-                startedAt: now,
-                recordPath: StorageFiles.directoryPath(directory),
-                summaryPath: summary.path
-            )
-            let state = directory.appending(path: ".state")
-            try StorageFiles.createDirectory(state)
-            try StorageFiles.atomic(JSONEncoder().encode(manifest), to: state.appending(path: "manifest.json"))
-            try StorageFiles.atomic(Data(MeetingRecord.transcriptHeader.utf8), to: directory.appending(path: "transcript.md"))
-            return MeetingRecord(directory: directory, manifest: manifest, lock: lock, utterances: [:])
-        }
+        let id = "\(formatter.string(from: now))-\(UUID().uuidString.prefix(8).lowercased())"
+        let directory = records.appending(path: id, directoryHint: .isDirectory)
+        let manifest = MeetingManifest(
+            meetingID: id,
+            startedAt: now,
+            recordPath: directory.path,
+            summaryPath: summaries.appending(path: "\(id).md").path
+        )
+        let state = directory.appending(path: ".state")
+        try StorageFiles.createDirectory(state)
+        try StorageFiles.atomic(JSONEncoder().encode(manifest), to: state.appending(path: "manifest.json"))
+        try StorageFiles.atomic(Data(MeetingRecord.transcriptHeader.utf8), to: directory.appending(path: "transcript.md"))
+        return MeetingRecord(directory: directory, manifest: manifest, lock: lock, utterances: [:])
     }
 
     // Read a meeting's progress and check that its paths belong to it.
@@ -189,17 +165,9 @@ struct MeetingStorage: Sendable {
         let attributes = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard attributes.isDirectory == true, attributes.isSymbolicLink == false,
               StorageFiles.nameExists(url) else { return nil }
-        guard StorageFiles.regularDirectory(url.deletingLastPathComponent()), StorageFiles.regularFile(url) else {
-            throw StorageError.problem("会議の記録情報が通常のファイルではありません")
-        }
         let manifest = try JSONDecoder().decode(MeetingManifest.self, from: Data(contentsOf: url))
-        guard manifest.version == 1,
-              manifest.meetingID == directory.lastPathComponent,
-              manifest.recordPath == StorageFiles.directoryPath(directory),
-              manifest.summaryPath.hasPrefix("/"),
-              !manifest.summaryPath.contains(where: \.isNewline),
-              URL(filePath: manifest.summaryPath).lastPathComponent == "\(manifest.meetingID).md",
-              manifest.committedThrough >= 0 else {
+        guard manifest.version == 1, manifest.meetingID == directory.lastPathComponent,
+              manifest.recordPath == directory.path else {
             throw StorageError.problem("会議の記録情報と保存先が一致しません")
         }
         return manifest
@@ -330,7 +298,6 @@ actor MeetingRecord {
     private var utterances: [String: Utterance]?
     private var segment: Int?
     private var pending = Data()
-    private var finishing = false
 
     // Open a locked record with its saved progress.
     fileprivate init(directory: URL, manifest: MeetingManifest, lock: RecordingLock, utterances: [String: Utterance]?) {
@@ -391,10 +358,6 @@ actor MeetingRecord {
 
     // Buffer incoming audio for the active segment.
     func appendPCM(_ interleaved: Data, segment newSegment: Int) throws {
-        guard !finishing, interleaved.count.isMultiple(of: 4),
-              newSegment >= 0, segment.map({ newSegment >= $0 }) ?? true else {
-            throw StorageError.problem("録音区間の順序またはPCMの形式が不正です")
-        }
         if segment != newSegment {
             try flush()
             segment = newSegment
@@ -438,10 +401,9 @@ actor MeetingRecord {
 
     // Save newly recognized speech.
     func appendUtterances(_ new: [Utterance]) throws {
-        guard !finishing else { return }
         var existing = try loadUtterances()
         var added: [Utterance] = []
-        for value in new where value.startFrame >= 0 && value.endFrame > value.startFrame && !value.text.isEmpty {
+        for value in new {
             let key = value.id(meetingID: id)
             if existing[key] == nil {
                 existing[key] = value
@@ -461,7 +423,6 @@ actor MeetingRecord {
 
     // Update recognition progress for a channel.
     func markRecognized(_ source: AudioSource, segment: Int, throughFrame: Int64, hadSpeech: Bool) throws {
-        guard !finishing else { return }
         setProgress(source, segment: segment, through: throughFrame, hadSpeech: hadSpeech)
         try saveManifest()
     }
@@ -496,7 +457,6 @@ actor MeetingRecord {
             utterances = loaded
             return loaded
         }
-        guard StorageFiles.regularFile(journal) else { throw StorageError.problem("発言記録を開けません") }
         let bytes = try Data(contentsOf: journal)
         let lastNewline = bytes.lastIndex(of: 10).map { $0 + 1 } ?? 0
         let valid = bytes.prefix(lastNewline)
@@ -655,17 +615,16 @@ actor MeetingRecord {
     ) async throws -> [Utterance] {
         var existing = Array(try loadUtterances().values)
         let bySegment = Dictionary(uniqueKeysWithValues: inputs.map { ($0.segment, $0) })
-        let lost = existing.filter { value in
-            bySegment[value.segment].map { !contains(value, in: $0) } ?? true
+        let isLost: (Utterance) -> Bool = { value in
+            bySegment[value.segment].map { !self.contains(value, in: $0) } ?? true
         }
+        let lost = existing.filter(isLost)
         if !lost.isEmpty {
             for value in lost {
                 manifest.recognition.removeAll { $0.source == value.source && $0.segment == value.segment }
             }
             try saveManifest()
-            existing.removeAll { value in
-                bySegment[value.segment].map { !contains(value, in: $0) } ?? true
-            }
+            existing.removeAll(where: isLost)
             try replaceUtterances(with: existing)
             try StorageFiles.atomic(render(existing), to: transcript)
         }
@@ -684,9 +643,6 @@ actor MeetingRecord {
                     }
                     let recognized = try await recognize(input, source)
                     try Task.checkCancellation()
-                    guard recognized.allSatisfy({ $0.source == source && contains($0, in: input) && !$0.text.isEmpty }) else {
-                        throw StorageError.problem("認識した発言が録音範囲と一致しません")
-                    }
                     let hadSpeech = try !recognized.isEmpty || progress?.hadSpeech == true || input.hasSpeech(from: source)
                     guard !hadSpeech || !recognized.isEmpty else {
                         throw StorageError.problem("発声を文字にできませんでした")
@@ -716,8 +672,7 @@ actor MeetingRecord {
               proof.frames == frames,
               inputHash.map({ $0 == proof.inputHash }) ?? true,
               let stamp = StorageFiles.stamp(of: url),
-              try StorageFiles.digest(file: url) == proof.digest,
-              StorageFiles.stamp(of: url) == stamp else { return false }
+              try StorageFiles.digest(file: url) == proof.digest else { return false }
         if !proof.published || proof.stamp != stamp {
             manifest.artifacts[artifact]?.published = true
             manifest.artifacts[artifact]?.stamp = stamp
@@ -751,8 +706,7 @@ actor MeetingRecord {
     private func discardTemporaries(in directory: URL, prefixes: [String]) throws {
         let files = try StorageFiles.fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         for file in files where file.lastPathComponent.contains(".partial.") &&
-            prefixes.contains(where: { file.lastPathComponent.hasPrefix($0) }) &&
-            StorageFiles.regularFile(file) {
+            prefixes.contains(where: { file.lastPathComponent.hasPrefix($0) }) {
             try StorageFiles.fileManager.removeItem(at: file)
         }
     }
@@ -760,7 +714,7 @@ actor MeetingRecord {
     // Remove the intermediate audio chunks.
     private func discardPCM() throws {
         let files = try StorageFiles.fileManager.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
-        for file in files where (try? PCMChunk(url: file)) != nil && file.pathExtension == "pcm" {
+        for file in files where file.pathExtension == "pcm" {
             try Task.checkCancellation()
             try StorageFiles.fileManager.removeItem(at: file)
         }
@@ -796,9 +750,6 @@ actor MeetingRecord {
         recognize: @Sendable (StoredAudio, AudioSource) async throws -> [Utterance],
         summarize: @Sendable (String, [Utterance]) async throws -> String
     ) async throws -> SavedMeeting {
-        guard !finishing else { throw StorageError.problem("会議を保存中です") }
-        finishing = true
-        defer { finishing = false }
         try Task.checkCancellation()
         try discardTemporaries(in: state, prefixes: [".meeting-"])
         try discardTemporaries(in: directory, prefixes: [".meeting-audio.m4a-", ".meeting-transcript.md-"])
@@ -835,7 +786,6 @@ actor MeetingRecord {
                 prefixes: [".meeting-\(summary.lastPathComponent)-\(manifest.ownership)-"]
             )
             if try matches(.summary, at: summary, frames: frames, inputHash: transcriptProof.digest) {
-                guard try manifest.ownsSummary() else { throw StorageError.problem("要約の会議IDが一致しません") }
                 return SavedMeeting(transcript: transcript, summary: summary, wasAlreadyComplete: wasPublished && existingAudio && existingTranscript)
             }
             guard !StorageFiles.nameExists(summary) else {
@@ -852,9 +802,6 @@ actor MeetingRecord {
                 markdown = try await summarize(id, source)
             }
             try Task.checkCancellation()
-            guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw StorageError.problem("要約が空でした")
-            }
             try complete(.summary, at: summary, frames: frames, inputHash: transcriptProof.digest) { output in
                 try StorageFiles.write(Data((manifest.summaryMarker + "\n" + markdown + bookmarkSection(source)).utf8), to: output)
             }

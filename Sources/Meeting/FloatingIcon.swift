@@ -78,12 +78,10 @@ import SwiftUI
         }
         if phase == .idle {
             model.elapsed = ""
-            if quitsWhenIdle { NSApp.terminate(nil) }
-        }
-        // App Nap would delay reading captured audio while another app is active.
-        if phase == .idle {
+            // App Nap would delay reading captured audio while another app is active.
             recordingActivity.map(ProcessInfo.processInfo.endActivity)
             recordingActivity = nil
+            if quitsWhenIdle { NSApp.terminate(nil) }
         } else if recordingActivity == nil {
             recordingActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Recording a meeting"

@@ -1,5 +1,4 @@
 // Define how a meeting session shows its state and receives controls.
-import Foundation
 
 enum MeetingPhase { case idle, preparing, recording, paused, saving }
 

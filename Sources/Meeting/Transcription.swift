@@ -57,7 +57,7 @@ final class LiveSegment {
                     guard let self else { return }
                     let ranges = voiceRanges[source] ?? VoiceRanges()
                     let audible = final.compactMap(ranges.heard)
-                    let lines = audible.filter { !$0.text.isEmpty }.map {
+                    let lines = audible.map {
                         Utterance(source: source, segment: number, startFrame: base + $0.start, endFrame: base + $0.end, text: $0.text)
                     }
                     pending += lines
@@ -193,19 +193,14 @@ func transcribeFile(_ audio: StoredAudio, source: AudioSource) async throws -> [
     do {
         for url in audio.chunks {
             try Task.checkCancellation()
-            let stereo = try StoredAudio.channels(of: Data(contentsOf: url))
+            let stereo = StoredAudio.channels(of: try Data(contentsOf: url))
             var samples = source == .zoom ? stereo.zoom : stereo.mic
-            if source == .mic {
-                for start in stride(from: 0, to: samples.count, by: 960) {
-                    let end = min(start + 960, samples.count)
-                    if voice.echoOnly(microphone: Array(samples[start..<end]), zoom: Array(stereo.zoom[start..<end])) {
-                        samples.replaceSubrange(start..<end, with: repeatElement(Int16(0), count: end - start))
-                    }
-                }
-            }
             for start in stride(from: 0, to: samples.count, by: 960) {
-                let end = min(samples.count, start + 960)
-                if CaptureVoice.isVoiced(Array(samples[start..<end])) {
+                let end = min(start + 960, samples.count)
+                let block = Array(samples[start..<end])
+                if source == .mic, voice.echoOnly(microphone: block, zoom: Array(stereo.zoom[start..<end])) {
+                    samples.replaceSubrange(start..<end, with: repeatElement(Int16(0), count: end - start))
+                } else if CaptureVoice.isVoiced(block) {
                     voiceRanges.voiced(from: offset + Int64(start), to: offset + Int64(end))
                 }
             }

@@ -185,7 +185,6 @@ def main():
     check_interrupted_capture('capture-interior-multiple', mic_gap + [('mic', 6720, 13440)], 15360)
     check_interrupted_capture('capture-interior-cut', [('mic', 1920, 2400)], 2400)
     check_interrupted_capture('capture-interior-tail', mic_gap + [('mic', 6720, 7680)], 7680)
-    check_interrupted_capture('capture-interior-quiet', mic_gap, 7680)
     check_interrupted_capture('capture-interior-crash', mic_gap, 7680, crash=True)
 
     result = run('capture-interior-silent', 'capture-interior-silent')

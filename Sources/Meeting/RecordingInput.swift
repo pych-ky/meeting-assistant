@@ -1,6 +1,8 @@
 // Supply live or recorded audio to the meeting controller.
-import Foundation
+#if MEETING_TESTING
 import AVFoundation
+import Foundation
+#endif
 
 @MainActor
 protocol RecordingInput: AnyObject {

@@ -259,7 +259,6 @@ struct FloatingIconCard: View {
         .floatingSurface(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    // Show recent messages.
     private var messages: some View {
         ForEach(model.messages) { Text($0.text).font(.system(size: 12)).lineSpacing(2).lineLimit(5) }
     }

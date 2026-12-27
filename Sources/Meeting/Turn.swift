@@ -83,7 +83,6 @@ final class Turn {
     private var active = true
     private var deadline: ContinuousClock.Instant?
     var requestFinal: ((AudioSource, Int64) -> Void)?
-    #if MEETING_TESTING
     private let traceStream = TimingTrace.enabled ? UUID().uuidString : ""
     private var traceState: [String: Int64] = [:]
 
@@ -120,7 +119,6 @@ final class Turn {
         trace("availability", fields: states.merging(["positionFrame": position, "lastVoiceFrame": lastVoice,
                                                       "watermarkFrame": finalized, "textThroughFrame": textThrough]) { current, _ in current })
     }
-    #endif
 
     // Connect reply generation to the selected model, references and display.
     init(engine: ModelEngine, choice: ModelChoice, snapshot: KnowledgeSnapshot?, terminal: any MeetingDisplay) {
@@ -277,9 +275,7 @@ final class Turn {
 
     // Display a reply with the question it answers, replacing an earlier one only for the same turn.
     private func show(_ candidate: ReplyCandidate, to question: String, turn: Int64? = nil) {
-        #if MEETING_TESTING
         let write = TimingTrace.begin("terminal_write", context: traceContext)
-        #endif
         terminal.suggestion(candidate.text, citations: candidate.citations, to: question,
                             revising: turn != nil && displayedTurn == turn)
         displayedTurn = turn
@@ -288,9 +284,9 @@ final class Turn {
                 if let reason = await reason.value { terminal.explain(candidate.text, to: question, reason: reason) }
             }
         }
-        #if MEETING_TESTING
         let writtenAt = DispatchTime.now().uptimeNanoseconds
         write?.finish("displayed", at: writtenAt)
+        #if MEETING_TESTING
         testDisplay(candidate.text, citations: candidate.citations, at: writtenAt)
         #endif
     }
@@ -301,15 +297,12 @@ final class Turn {
         terminal.clear()
         visible = false
         readingSuggestion = false
-        #if MEETING_TESTING
         trace("terminal_clear")
-        #endif
     }
+
     // Cancel reply work when recording in this segment stops.
     func stop() {
-        #if MEETING_TESTING
         trace("turn_end", detail: "segment_stopped", fields: ["lastVoiceFrame": lastVoice])
-        #endif
         active = false
         withdrawKeptReplies()
         invalidate(clear: false)
@@ -326,9 +319,7 @@ final class Turn {
             lastMic = position
         } else if mic {
             if !micSpeaking {
-                #if MEETING_TESTING
                 trace("cancel_revision", detail: "microphone_started")
-                #endif
                 invalidate(clear: false)
                 readingSuggestion = visible
             }
@@ -337,9 +328,7 @@ final class Turn {
             lastMic = position
         } else if micSpeaking && position - lastMic >= 14_400 {
             micSpeaking = false
-            #if MEETING_TESTING
             trace("cancel_revision", detail: "microphone_ended")
-            #endif
             invalidate()
         }
         if readingSuggestion && position - lastMic >= 28_800 { clearSuggestion() }
@@ -356,10 +345,8 @@ final class Turn {
                     unheard = (questionsHeard, deadline)
                 }
                 if startFrame == nil || changedSpeaker || frame.start - lastVoice >= 28_800 {
-                    #if MEETING_TESTING
                     trace("turn_end", detail: "next_turn", fields: ["lastVoiceFrame": lastVoice])
                     traceState = [:]
-                    #endif
                     keepPendingReply(endsTurn: true)
                     let previousText = textThrough >= lastVoice ? text : ""
                     previousSuppressedSpeech = spokenOver ? (lastVoice, previousText) : nil
@@ -371,13 +358,9 @@ final class Turn {
                     textThrough = -1
                     awaitingContinuation = false
                     dropEarlierPieces()
-                    #if MEETING_TESTING
                     trace("turn_start")
-                    #endif
                 } else {
-                    #if MEETING_TESTING
                     trace("cancel_revision", detail: "speech_resumed")
-                    #endif
                     keepPendingReply()
                 }
                 voiceStart = frame.start
@@ -388,19 +371,14 @@ final class Turn {
             lastVoice = position
             deadline = anchor.advanced(by: .seconds(Double(lastVoice) / 48_000 + 6))
         }
-        #if MEETING_TESTING
         if lastZoomVoiced && !zoom {
             trace("voice_end_detected", fields: ["lastVoiceFrame": lastVoice, "positionFrame": position])
         }
-        #endif
         lastZoomVoiced = zoom
     }
 
     // Update the current turn from revised and finalized Zoom transcription.
     func recognition(_ final: [SpeechPiece], _ partial: [SpeechPiece], through: Int64) {
-        #if MEETING_TESTING
-        let previousWatermark = finalized
-        #endif
         finalized = max(finalized, through)
         finalPieces.append(contentsOf: final)
         partials = partial
@@ -418,9 +396,6 @@ final class Turn {
             .sorted { $0.start < $1.start }
         repeatsEarlierSpeech = pieces.last.map { $0.start < startFrame } ?? false
         let nowText = pieces.map(\.text).joined()
-        #if MEETING_TESTING
-        let previousTextThrough = textThrough
-        #endif
         let hadCurrentWords = textThrough > voiceStart
         textThrough = pieces.lazy.map(\.end).max() ?? -1
         let clauses = pieces.last?.text.split(whereSeparator: { "。！？!?".contains($0) }) ?? []
@@ -442,9 +417,7 @@ final class Turn {
         let questionChanged = question != revisedQuestion && !sameRequest
         if sameRequest { question = revisedQuestion }
         if questionChanged || continuationChanged || (hadCurrentWords && textThrough <= voiceStart) {
-            #if MEETING_TESTING
             trace("cancel_revision", detail: "asr_changed")
-            #endif
             if let asked {
                 if heardQuestions.contains(where: { !$0.corrected && ($0.words == asked.words || ($0.followed && $0.number == asked.number)) }) {
                     keepPendingReply()
@@ -459,14 +432,10 @@ final class Turn {
         }
         reviseKeptQuestions(from: earlierQuestions)
         askUnheardQuestions()
-        #if MEETING_TESTING
-        if changed || continuationChanged || !final.isEmpty || finalized != previousWatermark || textThrough != previousTextThrough {
-            trace("asr_update", detail: questionChanged ? "text_changed" : (changed ? "equivalent_text" : "progress"),
-                  fields: ["watermarkFrame": finalized, "lastVoiceFrame": lastVoice, "textThroughFrame": textThrough,
-                           "finalPieces": Int64(final.count), "pendingPieces": Int64(partial.count),
-                           "coversVoiceTail": recognitionReady ? 1 : 0])
-        }
-        #endif
+        trace("asr_update", detail: questionChanged ? "text_changed" : (changed ? "equivalent_text" : "progress"),
+              fields: ["watermarkFrame": finalized, "lastVoiceFrame": lastVoice, "textThroughFrame": textThrough,
+                       "finalPieces": Int64(final.count), "pendingPieces": Int64(partial.count),
+                       "coversVoiceTail": recognitionReady ? 1 : 0])
     }
 
     // Normalize question punctuation without hiding a possible change in meaning.
@@ -559,9 +528,7 @@ final class Turn {
             .suffix(12).map { ConversationLine(speaker: $0.source.label, text: $0.text) }
         if history != input {
             history = input
-            #if MEETING_TESTING
             trace("cancel_revision", detail: "history_changed")
-            #endif
             if !settled { invalidate(clear: !micSpeaking) }
         }
     }
@@ -585,10 +552,8 @@ final class Turn {
         let context = microphoneContextReady ? history : history.filter { $0.speaker != AudioSource.mic.label }
         // Other choices can draft on this Mac, where one reply has to finish before another starts.
         let previous = choice.judgesReplies ? nil : previousGeneration
-        #if MEETING_TESTING
         let attempt = traceContext
         trace("reply_scheduled", detail: reason, fields: ["lastVoiceFrame": lastVoice, "positionFrame": position])
-        #endif
         return Task { [weak self, engine, choice, snapshot] in
             defer {
                 if let self {
@@ -597,45 +562,29 @@ final class Turn {
                 }
             }
             do {
-                #if MEETING_TESTING
                 let wait = previous == nil ? nil : TimingTrace.begin("previous_reply", context: attempt)
-                #endif
                 await previous?.value
-                #if MEETING_TESTING
                 wait?.finish(Task.isCancelled ? "cancelled" : "completed")
-                #endif
                 try Task.checkCancellation()
                 let current: @Sendable () async -> Bool = { [weak self] in await self?.current(stamp) == true }
-                let result: ReplyCandidate?
-                #if MEETING_TESTING
-                result = try await TimingTrace.$context.withValue(attempt) {
+                let result = try await TimingTrace.$context.withValue(attempt) {
                     try await TimingTrace.measure("reply") {
                         try await engine.reply(question: question, history: context, knowledge: snapshot,
                                                choice: choice, isCurrent: current, deadline: deadline)
                     }
                 }
-                #else
-                result = try await engine.reply(question: question, history: context, knowledge: snapshot,
-                                                choice: choice, isCurrent: current, deadline: deadline)
-                #endif
                 guard let self, self.current(stamp) else {
-                    #if MEETING_TESTING
                     TimingTrace.point("reply_outcome", context: attempt,
                                       detail: .now >= deadline ? "deadline" : "stale")
-                    #endif
                     return
                 }
                 if finishing[stamp] != nil {
                     if let result, await engine.validate(result, knowledge: snapshot), self.current(stamp) { show(result, to: question) }
                 } else { candidate = result }
-                #if MEETING_TESTING
                 TimingTrace.point("reply_outcome", context: attempt,
                                   detail: result == nil ? "no_candidate" : "candidate")
-                #endif
             } catch {
-                #if MEETING_TESTING
                 TimingTrace.point("reply_outcome", context: attempt, detail: TimingTrace.outcome(error))
-                #endif
                 if let self, self.current(stamp), lastFailure != error.localizedDescription {
                     lastFailure = error.localizedDescription
                     terminal.status("返答案を休止しました（" + lastFailure + "）")
@@ -646,9 +595,7 @@ final class Turn {
 
     // Request recognition, generation, and display as each becomes ready.
     func tick() {
-        #if MEETING_TESTING
         traceAvailability()
-        #endif
         guard active, startFrame != nil, !spokenOver, !micSpeaking,
               let deadline, ContinuousClock.now < deadline else { return }
         let silence = position - lastVoice
@@ -660,20 +607,16 @@ final class Turn {
             text.trimmingCharacters(in: .whitespacesAndNewlines).last.map { "。！？!?".contains($0) } == true
         if (early || silence >= 144_000), askedFinal != lastVoice, finalized < lastVoice {
             askedFinal = lastVoice
-            #if MEETING_TESTING
             trace("force_finalize_requested", detail: early ? "stable_text_through_voice" : "three_second_fallback",
                   fields: ["throughFrame": position - 960, "lastVoiceFrame": lastVoice, "textThroughFrame": textThrough])
-            #endif
             requestFinal?(.zoom, position - 960)
         }
         guard replyable, textThrough > voiceStart else { return }
         if !microphoneContextReady {
             if position - precedingMic >= 144_000, askedMicFinal != precedingMic {
                 askedMicFinal = precedingMic
-                #if MEETING_TESTING
                 trace("force_finalize_requested", detail: "preceding_microphone",
                       fields: ["throughFrame": position - 960, "lastVoiceFrame": lastVoice])
-                #endif
                 requestFinal?(.mic, position - 960)
             }
             return
@@ -687,21 +630,13 @@ final class Turn {
         }
         guard !visible, display == nil, let candidate, displayReady, silence >= 28_800 else { return }
         let stamp = version
-        #if MEETING_TESTING
         let attempt = traceContext
-        #endif
         display = Task {
-            #if MEETING_TESTING
             let validation = TimingTrace.begin("display_validation", context: attempt)
-            #endif
             let valid = await engine.validate(candidate, knowledge: snapshot)
-            #if MEETING_TESTING
             validation?.finish(valid ? "valid" : "evidence_changed")
-            #endif
             guard current(stamp), !lastZoomVoiced else {
-                #if MEETING_TESTING
                 TimingTrace.point("display_skipped", context: attempt, detail: .now >= deadline ? "deadline" : "stale")
-                #endif
                 return
             }
             guard displayReady else {
@@ -712,9 +647,7 @@ final class Turn {
                 show(candidate, to: question, turn: startFrame)
                 visible = true
             } else {
-                #if MEETING_TESTING
                 trace("cancel_revision", detail: "display_evidence_changed")
-                #endif
                 invalidate()
                 changedAt = .now
                 questionChangedAt = changedAt
