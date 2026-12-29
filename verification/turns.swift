@@ -128,7 +128,7 @@ struct TurnVerification {
         guard let path = ProcessInfo.processInfo.environment["MEETING_TEST_DISPLAYS"] else {
             throw TurnFailure("MEETING_TEST_DISPLAYS is required")
         }
-        let log = URL(fileURLWithPath: path)
+        let log = URL(filePath: path)
         let terminal = try Terminal()
         defer {
             terminal.restore()

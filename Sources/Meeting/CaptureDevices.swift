@@ -112,7 +112,7 @@ private struct ZoomAudioProcesses {
                 var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
                 guard proc_pidpath(process, &path, UInt32(path.count)) > 0 else { return nil }
                 let bytes = path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-                let executable = URL(fileURLWithPath: String(decoding: bytes, as: UTF8.self))
+                let executable = URL(filePath: String(decoding: bytes, as: UTF8.self))
                     .resolvingSymlinksInPath().standardizedFileURL.path
                 guard executable.hasPrefix(bundlePath + "/Contents/") else { return nil }
                 selectedByBundle = helperPaths[executable] != nil
