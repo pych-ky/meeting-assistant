@@ -476,12 +476,13 @@ actor MeetingRecord {
         return loaded
     }
 
-    // Replace the transcript journal with the revised entries.
+    // Save the revised journal and its transcript together.
     private func replaceUtterances(with values: [Utterance]) throws {
         var unique: [String: Utterance] = [:]
         for value in values { unique[value.id(meetingID: id)] = value }
         try StorageFiles.atomic(try encode(sorted(unique.values)), to: journal)
         utterances = unique
+        try StorageFiles.atomic(render(values), to: transcript)
     }
 
     // Order utterances for transcript output.
@@ -576,9 +577,9 @@ actor MeetingRecord {
     private func recognitionInputs(_ chunks: [PCMChunk]) -> [StoredAudio] {
         Dictionary(grouping: chunks, by: \.segment)
             .sorted { $0.key < $1.key }
-            .compactMap { segment, chunks in
-                guard let first = chunks.first, let last = chunks.last else { return nil }
-                return StoredAudio(segment: segment, startFrame: first.start, frameCount: last.end - first.start, chunks: chunks.map(\.url))
+            .map { segment, chunks in
+                let start = chunks[0].start
+                return StoredAudio(segment: segment, startFrame: start, frameCount: chunks.last!.end - start, chunks: chunks.map(\.url))
             }
     }
 
@@ -626,7 +627,6 @@ actor MeetingRecord {
             try saveManifest()
             existing.removeAll(where: isLost)
             try replaceUtterances(with: existing)
-            try StorageFiles.atomic(render(existing), to: transcript)
         }
 
         var errors: [String] = []
@@ -634,10 +634,9 @@ actor MeetingRecord {
             for source in [AudioSource.zoom, .mic] {
                 try Task.checkCancellation()
                 let progress = manifest.recognition.first { $0.source == source && $0.segment == input.segment }
-                let hasText = existing.contains { $0.source == source && $0.segment == input.segment }
                 do {
                     if progress?.throughFrame == input.endFrame {
-                        if hasText { continue }
+                        if existing.contains(where: { $0.source == source && $0.segment == input.segment }) { continue }
                         let hadSpeech = try progress?.hadSpeech == true || input.hasSpeech(from: source)
                         if !hadSpeech { continue }
                     }
@@ -650,7 +649,6 @@ actor MeetingRecord {
                     existing.removeAll { $0.source == source && $0.segment == input.segment }
                     existing.append(contentsOf: recognized)
                     try replaceUtterances(with: existing)
-                    try StorageFiles.atomic(render(existing), to: transcript)
                     manifest.recognition.removeAll { $0.source == source && $0.segment == input.segment }
                     setProgress(source, segment: input.segment, through: input.endFrame, hadSpeech: hadSpeech)
                     try saveManifest()

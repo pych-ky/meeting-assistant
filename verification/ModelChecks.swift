@@ -31,7 +31,7 @@ private actor Gate {
 @main struct ModelChecks {
     // Exercise model responses against controlled reference material.
     static func main() async throws {
-        let root = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
+        let root = URL(filePath: CommandLine.arguments[1]).resolvingSymlinksInPath()
         if CommandLine.arguments[2] == "real" {
             let commit = CommandLine.arguments[3]
             let choice = CommandLine.arguments.dropFirst(4).first.map(ModelChoice.openAI) ?? .local
@@ -45,13 +45,13 @@ private actor Gate {
     static func runMock(_ root: URL, port: String) async throws {
         let endpoint = URL(string: "http://127.0.0.1:\(port)/v1/responses")!
         let cloud = ModelChoice.openAI("fixture-model")
-        let publicFile = root.appendingPathComponent("wire-approved-new.md")
-        let privateFile = root.appendingPathComponent("wire-private-never-send.md")
-        let changedFile = root.appendingPathComponent("wire-delete-pending.md")
-        let noReason = root.appendingPathComponent("wire-no-reason.md")
-        let glossary = root.appendingPathComponent("glossary.md")
-        let labeling = root.appendingPathComponent("wire-private-labels.md")
-        let otherLabeling = root.appendingPathComponent("wire-private-other-labels.md")
+        let publicFile = root.appending(path: "wire-approved-new.md")
+        let privateFile = root.appending(path: "wire-private-never-send.md")
+        let changedFile = root.appending(path: "wire-delete-pending.md")
+        let noReason = root.appending(path: "wire-no-reason.md")
+        let glossary = root.appending(path: "glossary.md")
+        let labeling = root.appending(path: "wire-private-labels.md")
+        let otherLabeling = root.appending(path: "wire-private-other-labels.md")
         let passed = "銀の入荷ラベルは点検に合格した箱です。"
         let failed = "銅の入荷ラベルは点検に合格しなかった箱です。"
         let repacked = "鉄の入荷ラベルは梱包し直した箱です。"
@@ -72,7 +72,7 @@ private actor Gate {
              "台車が衝突したときは藍の入荷ラベルと呼びます。", collided, false),
             (crossed, "点検に合格したときは鉄の入荷ラベルと呼びます。", passed, false),
         ]
-        let config = root.appendingPathComponent("wire-knowledge.json")
+        let config = root.appending(path: "wire-knowledge.json")
         let inputs = [
             KnowledgeInput(kind: .text, path: publicFile.path, allowCloud: true),
             .init(kind: .text, path: privateFile.path),
@@ -114,7 +114,7 @@ private actor Gate {
         try "# 入荷ラベル\n\(passed)\(failed)".write(to: labeling, atomically: true, encoding: .utf8)
         try "# 入荷ラベル\n\(repacked)\(collided)".write(to: otherLabeling, atomically: true, encoding: .utf8)
         try JSONEncoder().encode(inputs).write(to: config, options: .atomic)
-        let knowledge = KnowledgeIndex(inputs: inputs, cacheDirectory: root.appendingPathComponent("wire-cache")) {
+        let knowledge = KnowledgeIndex(inputs: inputs, cacheDirectory: root.appending(path: "wire-cache")) {
             try JSONDecoder().decode([KnowledgeInput].self, from: Data(contentsOf: config))
         }
         try await knowledge.refresh()
@@ -1143,8 +1143,8 @@ private actor Gate {
 
     // Check the selected live model with synthetic references.
     static func runReal(_ root: URL, commit: String, choice: ModelChoice) async throws {
-        let publicFile = root.appendingPathComponent("wire-public.md")
-        let privateFile = root.appendingPathComponent("wire-private.md")
+        let publicFile = root.appending(path: "wire-public.md")
+        let privateFile = root.appending(path: "wire-private.md")
         try """
         # 通知の再試行
         https://github.com/example/notify/pull/42
@@ -1159,8 +1159,8 @@ private actor Gate {
         let knowledge = KnowledgeIndex(inputs: [
             .init(kind: .text, path: publicFile.path, allowCloud: true),
             .init(kind: .text, path: privateFile.path),
-            .init(kind: .git, path: root.appendingPathComponent("git").path),
-        ], cacheDirectory: root.appendingPathComponent("cache"))
+            .init(kind: .git, path: root.appending(path: "git").path),
+        ], cacheDirectory: root.appending(path: "cache"))
         try await knowledge.refresh()
         let snapshot = try await knowledge.snapshot()
         let history = [ConversationLine(speaker: "自分", text: "example/notify のPR 42の件です。")]

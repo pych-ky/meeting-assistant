@@ -27,7 +27,7 @@ final class FixedInput: RecordingInput {
     init(directory: URL) throws {
         // Open a mono recording in the expected sample format.
         func open(_ name: String) throws -> AVAudioFile {
-            let f = try AVAudioFile(forReading: directory.appendingPathComponent(name), commonFormat: .pcmFormatInt16, interleaved: false)
+            let f = try AVAudioFile(forReading: directory.appending(path: name), commonFormat: .pcmFormatInt16, interleaved: false)
             guard f.processingFormat.channelCount == 1, f.processingFormat.sampleRate == 48_000 else { throw MeetingError("固定音声は48 kHzモノラルで指定してください") }
             return f
         }
@@ -40,7 +40,7 @@ final class FixedInput: RecordingInput {
         offset = playhead
         begin = DispatchTime.now().uptimeNanoseconds
         if let path = ProcessInfo.processInfo.environment["MEETING_TEST_CLOCK"] {
-            try Data("\(begin)\n".utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+            try Data("\(begin)\n".utf8).write(to: URL(filePath: path), options: .atomic)
         }
     }
     // Build frames up to the current playback position.
@@ -76,7 +76,7 @@ struct DeviceInputFactory {
     static func make() throws -> any RecordingInput {
         #if MEETING_TESTING
         if let directory = ProcessInfo.processInfo.environment["MEETING_TEST_INPUT"] {
-            return try FixedInput(directory: URL(fileURLWithPath: directory))
+            return try FixedInput(directory: URL(filePath: directory))
         }
         #endif
         return AudioCapture()

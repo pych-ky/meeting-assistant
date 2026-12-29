@@ -55,7 +55,7 @@ struct KnowledgeInput: Codable, Sendable {
         guard expanded.hasPrefix("/") else {
             throw KnowledgeError.message("資料のパスには絶対パスを指定してください")
         }
-        let original = URL(fileURLWithPath: expanded).standardizedFileURL
+        let original = URL(filePath: expanded, directoryHint: .checkFileSystem).standardizedFileURL
         let resolved = original.resolvingSymlinksInPath()
         guard safeKnowledgePath(original.path), safeKnowledgePath(resolved.path) else {
             throw KnowledgeError.message("認証情報の保管場所は資料に指定できません")
@@ -182,7 +182,7 @@ private struct Inventory: Codable, Sendable {
             }
         }
         files = permissions.keys.sorted().compactMap { path in
-            File(url: URL(fileURLWithPath: path), allowCloud: permissions[path] == true)
+            File(url: URL(filePath: path), allowCloud: permissions[path] == true)
         }
         self.repositories = repositories.values.sorted { $0.path < $1.path }
     }
@@ -201,7 +201,7 @@ private enum GitKnowledge {
     // Capture output from a Git query in the selected repository.
     static func read(_ path: String, _ arguments: [String]) -> String? {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.executableURL = URL(filePath: "/usr/bin/git")
         process.arguments = ["--no-lazy-fetch", "-C", path, "--no-pager", "-c", "core.fsmonitor=false"]
             + arguments
         process.environment = ["PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0"]
@@ -224,7 +224,7 @@ private enum GitKnowledge {
     static func head(_ path: String) -> String? {
         guard let output = read(path, ["rev-parse", "--show-toplevel", "--verify", "HEAD"])?.trimmingCharacters(in: .newlines),
               let split = output.lastIndex(of: "\n"),
-              URL(fileURLWithPath: String(output[..<split])).resolvingSymlinksInPath().path == path else {
+              URL(filePath: String(output[..<split])).resolvingSymlinksInPath().path == path else {
             return nil
         }
         return String(output[output.index(after: split)...])
@@ -289,7 +289,7 @@ struct KnowledgeDocument: Codable, Equatable, Sendable {
 
     var citation: String {
         head == nil ? ([path, title].filter { !$0.isEmpty }.joined(separator: " § ")) :
-            "\(URL(fileURLWithPath: path).lastPathComponent) \(version)"
+            "\(URL(filePath: path).lastPathComponent) \(version)"
     }
 
     // Recognize explicit references to this document.
@@ -316,7 +316,7 @@ struct KnowledgeDocument: Codable, Equatable, Sendable {
     }
 
     var current: Bool {
-        let url = URL(fileURLWithPath: path)
+        let url = URL(filePath: path)
         guard url.resolvingSymlinksInPath().path == path, safeKnowledgePath(path) else { return false }
         if let head {
             return GitKnowledge.head(path) == head &&
@@ -440,7 +440,7 @@ private func commitReferences(_ text: String) -> [String] {
 
 // Split a reference file into searchable sections.
 private func makeDocuments(_ file: Inventory.File) -> [KnowledgeDocument] {
-    let url = URL(fileURLWithPath: file.path)
+    let url = URL(filePath: file.path)
     guard let data = readKnowledgeFile(url),
           let text = String(data: data, encoding: .utf8) else { return [] }
     let version = knowledgeDigest(data)
@@ -611,7 +611,7 @@ actor KnowledgeIndex {
          currentInputs: (@Sendable () throws -> [KnowledgeInput])? = nil) {
         self.inputs = inputs
         directory = cacheDirectory ?? FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/com.pych-ky.meeting", isDirectory: true)
+            .appending(path: "Library/Caches/com.pych-ky.meeting", directoryHint: .isDirectory)
         self.currentInputs = currentInputs
     }
 
@@ -670,13 +670,13 @@ struct KnowledgeSnapshot: Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let key = knowledgeDigest(knowledgeJSON(inputs))
-        let target = directory.appendingPathComponent("v3-\(key).sqlite3")
+        let target = directory.appending(path: "v3-\(key).sqlite3")
         if let database = try? KnowledgeDatabase(target, readOnly: true),
            (try? database.version()) == inventory.version {
             return .init(version: inventory.version, databaseURL: target, inputs: inputs,
                          currentInputs: currentInputs)
         }
-        let temporary = directory.appendingPathComponent(".\(UUID().uuidString).sqlite3")
+        let temporary = directory.appending(path: ".\(UUID().uuidString).sqlite3")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard fd >= 0 else { throw KnowledgeError.message("資料の索引の一時ファイルを作れません") }
         close(fd)

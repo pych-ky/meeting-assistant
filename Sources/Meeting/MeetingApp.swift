@@ -144,7 +144,7 @@ private final class MeetingController {
         #endif
         if !config.knowledge.isEmpty {
             #if MEETING_TESTING
-            let cache = ProcessInfo.processInfo.environment["MEETING_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
+            let cache = ProcessInfo.processInfo.environment["MEETING_TEST_CACHE"].map { URL(filePath: $0) }
             #else
             let cache: URL? = nil
             #endif
