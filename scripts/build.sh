@@ -2,8 +2,9 @@
 # Build and package the meeting executable for local use.
 set -eu
 cd "$(dirname "$0")/.."
-swift build -c release --product Meeting
-bin=$(swift build -c release --show-bin-path)
+# SwiftPM can't create its own sandbox inside Codex's, which still applies.
+swift build ${CODEX_SANDBOX:+--disable-sandbox} -c release --product Meeting
+bin=$(swift build ${CODEX_SANDBOX:+--disable-sandbox} -c release --show-bin-path)
 app=.build/Meeting.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$bin/Meeting" "$app/Contents/MacOS/Meeting"
